@@ -1,9 +1,7 @@
 import os
-import cv2
-import urllib.request
-import numpy as np
 import rclpy
 from rclpy.node import Node
+from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
 from std_msgs.msg import String
 from fastapi import FastAPI
 from fastapi.responses import StreamingResponse, FileResponse
@@ -11,7 +9,72 @@ from fastapi.staticfiles import StaticFiles
 import uvicorn
 import threading
 
-app = FastAPI()
+from contextlib import asynccontextmanager
+from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from bulldozer.vision.runtime import Runtime
+from bulldozer.vision.detector import Config
+from fastapi import HTTPException
+
+vision = Runtime({
+    'phone': (os.environ.get('PHONE_STREAM_URL', 'http://10.42.0.50:8081/video'), True),
+    'claw': (os.environ.get('ESP_CAM_URL', 'http://10.42.0.60/'), False),
+})
+
+def spin_bridge(executor):
+    try:
+        executor.spin()
+    except (ExternalShutdownException, KeyboardInterrupt):
+        pass
+
+@asynccontextmanager
+async def lifespan(app):
+    global bridge
+    rclpy.init()
+    bridge = TeleopBridge()
+    executor = SingleThreadedExecutor()
+    executor.add_node(bridge)
+    ros_thread = threading.Thread(target=spin_bridge, args=(executor,), daemon=True)
+    ros_thread.start()
+    vision.start()
+    try:
+        yield
+    finally:
+        vision.close()
+        executor.shutdown()
+        ros_thread.join(timeout=3)
+        bridge.destroy_node()
+        rclpy.try_shutdown()
+
+app = FastAPI(lifespan=lifespan)
+
+@app.get('/api/vision')
+def vision_status():
+    with vision.lock:
+        return dict(vision.status)
+
+@app.get('/api/benchmarks')
+def benchmark_results():
+    import json
+    root = Path(__file__).resolve().parents[3] / 'benchmark_results'
+    results = []
+    for path in sorted(root.glob('*/summary.json'), reverse=True)[:50]:
+        try:
+            results.append(json.loads(path.read_text()))
+        except (OSError, ValueError):
+            continue
+    return results
+
+@app.post('/api/vision')
+def vision_config(body: dict):
+    try:
+        vision.configure(Config(**body.get('config', {})) if body.get('enabled') else None,
+                         body.get('camera', 'phone'))
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(400, str(exc))
+    return {'accepted': True}
+
 WEB_DIR = os.path.dirname(os.path.abspath(__file__))
 app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
 
@@ -31,48 +94,14 @@ class TeleopBridge(Node):
         msg.data = cmd
         self.arm_pub.publish(msg)
 
-rclpy.init()
-bridge = TeleopBridge()
-threading.Thread(target=lambda: rclpy.spin(bridge), daemon=True).start()
-
-PHONE_STREAM_URL = "http://10.42.0.50:8081/video"
-ESP_CAM_URL      = "http://10.42.0.60/"
-
-def stream_mjpeg_safe(url, rotate_ccw=False):
-    """Safely reads MJPEG HTTP bytes without FFmpeg double-free crashes."""
-    while True:
-        try:
-            stream = urllib.request.urlopen(url, timeout=3)
-            bytes_data = b''
-            while True:
-                bytes_data += stream.read(4096)
-                a = bytes_data.find(b'\xff\xd8') # JPEG Start
-                b = bytes_data.find(b'\xff\xd9') # JPEG End
-                if a != -1 and b != -1:
-                    jpg = bytes_data[a:b+2]
-                    bytes_data = bytes_data[b+2:]
-                    
-                    if rotate_ccw:
-                        frame = cv2.imdecode(np.frombuffer(jpg, dtype=np.uint8), cv2.IMREAD_COLOR)
-                        if frame is not None:
-                            frame = cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
-                            _, encoded = cv2.imencode('.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), 65])
-                            jpg = encoded.tobytes()
-
-                    yield (b'--frame\r\n'
-                           b'Content-Type: image/jpeg\r\n\r\n' + jpg + b'\r\n')
-        except Exception:
-            # Reconnect automatically without killing the process
-            continue
-
 @app.get('/video_feed')
 def video_feed():
-    return StreamingResponse(stream_mjpeg_safe(PHONE_STREAM_URL, rotate_ccw=True), 
+    return StreamingResponse(vision.video('phone'),
                              media_type='multipart/x-mixed-replace; boundary=frame')
 
 @app.get('/cam2_feed')
 def cam2_feed():
-    return StreamingResponse(stream_mjpeg_safe(ESP_CAM_URL, rotate_ccw=False), 
+    return StreamingResponse(vision.video('claw'),
                              media_type='multipart/x-mixed-replace; boundary=frame')
 
 @app.get('/cmd/drive/{cmd}')

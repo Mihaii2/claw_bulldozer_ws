@@ -43,6 +43,18 @@
 
             <!-- Sidebar Panel -->
             <aside class="sidebar">
+                <div class="card">
+                    <h3>Object detection</h3>
+                    <label>Detection mode <select id="detection-mode"><option value="general">General objects</option><option value="text">Text prompts (YOLOE)</option></select></label>
+                    <label id="prompt-label" hidden>Objects to find <input id="prompts" placeholder="blue water bottle, cup"><small>Separate targets with commas. Color and detail matching can be imperfect.</small></label>
+                    <label id="model-label">Model <select id="model"><option>yolo26n.pt</option><option>yolo11n.pt</option></select></label>
+                    <label>Camera <select id="camera"><option value="phone">Phone</option><option value="claw">Claw</option></select></label>
+                    <label>Device <select id="device"><option value="cuda:0">GPU</option><option value="cpu">CPU</option></select></label>
+                    <label>Confidence <input id="confidence" type="number" min="0" max="1" step="0.05" value="0.25"></label>
+                    <button id="start-detection">Apply / Start</button><button id="stop-detection">Stop</button>
+                    <p>First use downloads the selected weights. Scores are model confidence, not accuracy.</p>
+                    <output id="vision-status">Off</output><details><summary>Saved benchmarks</summary><button id="refresh-benchmarks">Refresh results</button><div id="benchmark-results"></div></details>
+                </div>
                 <div class="card status-card">
                     <h3>Telemetry</h3>
                     <div class="telemetry-row">
@@ -71,5 +83,5 @@
             </aside>
         </main>
     </div>
-</body>
+<script src="/static/vision.js"></script></body>
 </html>

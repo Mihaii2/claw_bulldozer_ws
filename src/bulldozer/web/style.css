@@ -198,4 +198,10 @@ kbd {
 @keyframes live-blink {
     0%, 100% { opacity: 1; }
     50% { opacity: 0.4; }
-}
+}.sidebar { overflow-y: auto; }
+.sidebar label { display: block; margin: 8px 0; }
+.sidebar select, .sidebar input { max-width: 150px; }
+.sidebar output { display: block; overflow-wrap: anywhere; }
+
+.sidebar label[hidden] { display: none; }
+.sidebar small { display: block; font-size: .75rem; color: #94a3b8; }

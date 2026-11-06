@@ -386,3 +386,7 @@ docker run -it --rm --net=host microros/micro-ros-agent:jazzy udp4 --port 8888
 # Connect to the local router network ("Project") and navigate to:
 http://10.42.0.x/
 ```
+## Live object detection and benchmarking
+
+See [the vision guide](src/bulldozer/VISION.md) for isolated dependency setup,
+cockpit detection controls, annotated camera streams and offline benchmark commands.

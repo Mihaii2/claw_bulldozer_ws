@@ -22,3 +22,10 @@ __pycache__/
 *.pyc
 CMakeFiles/
 CMakeCache.txt
+# Local inference environment, weights and experiment outputs
+.venv-vision/
+*.pt
+benchmark_results/
+# Cached YOLOE text encoders
+mobileclip*.ts
+.mobileclip*.part

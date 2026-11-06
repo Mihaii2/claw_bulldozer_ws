@@ -35,14 +35,12 @@ colcon build --symlink-install --packages-select bulldozer micro_ros_msgs
 echo "==> Sourcing Workspace Overlay..."
 source install/setup.bash
 
-# 6. Set Gazebo Mesh Resource Path & GPU Rendering Flags
-export GZ_SIM_RESOURCE_PATH="$WORKSPACE_DIR/install/bulldozer/share:$WORKSPACE_DIR/src/bulldozer:$GZ_SIM_RESOURCE_PATH"
-export GZ_RENDER_ENGINE=ogre2
-export __GLX_VENDOR_LIBRARY_NAME=nvidia
-
 # 7. Start Web Cockpit Server & Open Browser Tab
 echo "==> Starting Web UI Cockpit on http://localhost:5000..."
-python3 "$WORKSPACE_DIR/src/bulldozer/web/web_server.py" &
+VISION_PYTHON="$WORKSPACE_DIR/.venv-vision/bin/python"
+if [[ ! -x "$VISION_PYTHON" ]]; then VISION_PYTHON=python3; fi
+"$VISION_PYTHON" "$WORKSPACE_DIR/src/bulldozer/web/web_server.py" &
+COCKPIT_PID=$!
 (sleep 1.5 && xdg-open "http://localhost:5000" 2>/dev/null || true) &
 
 # 8. Launch Teleop Terminal
@@ -50,12 +48,11 @@ echo "==> Launching Bulldozer Multi-Key Teleop Window..."
 gnome-terminal --title="Bulldozer Claw Teleop" -- bash -c "
   source /opt/ros/jazzy/setup.bash
   source '$WORKSPACE_DIR/install/setup.bash'
-  echo 'Waiting for simulation & micro-ROS bridge to initialize...'
+  echo 'Waiting for micro-ROS connection to initialize...'
   sleep 3
   ros2 run bulldozer teleop_keyboard
   exec bash
 "
 
-# 9. Launch Gazebo, Bridges, State Publisher, Tracker, and RViz
-echo "==> Starting Simulation, Bridge, Tracker & RViz..."
-ros2 launch bulldozer bulldozer.launch.py
+# Keep the cockpit running in hardware-only mode (no simulation or RViz).
+wait "$COCKPIT_PID"
