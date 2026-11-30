@@ -43,6 +43,8 @@ if [[ ! -x "$VISION_PYTHON" ]]; then VISION_PYTHON=python3; fi
 COCKPIT_PID=$!
 (sleep 1.5 && xdg-open "http://localhost:5000" 2>/dev/null || true) &
 
+# Manual keyboard controls are available by default and override AI actions.
+if [[ "${ENABLE_KEYBOARD_TELEOP:-1}" == "1" ]]; then
 # 8. Launch Teleop Terminal
 echo "==> Launching Bulldozer Multi-Key Teleop Window..."
 gnome-terminal --title="Bulldozer Claw Teleop" -- bash -c "
@@ -54,5 +56,7 @@ gnome-terminal --title="Bulldozer Claw Teleop" -- bash -c "
   exec bash
 "
 
+fi
+trap 'kill -TERM "$COCKPIT_PID" 2>/dev/null || true' INT TERM EXIT
 # Keep the cockpit running in hardware-only mode (no simulation or RViz).
 wait "$COCKPIT_PID"

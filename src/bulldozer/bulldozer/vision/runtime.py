@@ -1,4 +1,5 @@
 """Shared latest-frame capture and single-owner model worker."""
+from dataclasses import asdict
 import threading
 import time
 import urllib.request
@@ -13,7 +14,8 @@ class Runtime:
         self.outputs = {}
         self.lock = threading.Lock()
         self.stop = threading.Event()
-        self.request = (0, None, 'phone')
+        self.request = (0, None, 'claw')
+        self.observations = {}
         self.status = {'state': 'off'}
         self.threads = []
 
@@ -30,6 +32,7 @@ class Runtime:
         with self.lock:
             self.request = (self.request[0]+1, config, camera)
             self.outputs.clear()
+            self.observations.clear()
             self.status = {'state': 'loading' if config else 'off'}
 
     def capture(self, name, url, rotate):
@@ -92,6 +95,7 @@ class Runtime:
                         with self.lock:
                             if version == self.request[0] and ok:
                                 self.outputs[camera] = (frame[0], frame[1], jpeg.tobytes())
+                                self.observations[camera] = (frame, detections)
                                 self.status = {'state': 'running', 'latency_ms': round(elapsed*1000, 1),
                                                'inference_fps': round(1/elapsed, 1), 'objects': len(detections),
                                                'model': config.model, 'camera': camera}
@@ -127,6 +131,31 @@ class Runtime:
                 yield b'--frame\r\nContent-Type: image/jpeg\r\n\r\n'+jpeg+b'\r\n'
             else:
                 self.stop.wait(.02)
+
+    def snapshot(self, camera='claw'):
+        """Return a JPEG and same-frame detections; never attach old boxes to new pixels."""
+        with self.lock:
+            raw = self.frames.get(camera)
+            matched = self.observations.get(camera)
+            if raw is None or time.monotonic()-raw[1] > 2:
+                raise ValueError('No fresh claw-camera image available')
+            frame, detections = matched if matched and time.monotonic()-matched[0][1] < .75 else (raw, [])
+        image = frame[2]
+        height, width = image.shape[:2]
+        scale = min(1, 640/max(height, width))
+        resized = cv2.resize(image, (round(width*scale), round(height*scale)))
+        ok, jpeg = cv2.imencode('.jpg', resized, [cv2.IMWRITE_JPEG_QUALITY, 85])
+        if not ok:
+            raise ValueError('Cannot encode planner image')
+        boxes = []
+        for detection in detections:
+            data = asdict(detection)
+            x1,y1,x2,y2 = detection.bbox_xyxy
+            data['bbox_xyxy'] = [x1/width,y1/height,x2/width,y2/height]
+            boxes.append(data)
+        return {'camera':camera, 'sequence':frame[0], 'image_size':[resized.shape[1],resized.shape[0]],
+                'frame_age_ms':round((time.monotonic()-frame[1])*1000),
+                'detections':boxes, 'box_units':'normalized original-image coordinates'}, jpeg.tobytes(), frame[1]
 
     def close(self):
         self.stop.set()

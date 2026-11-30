@@ -29,3 +29,6 @@ benchmark_results/
 # Cached YOLOE text encoders
 mobileclip*.ts
 .mobileclip*.part
+
+# Pickup experiment snapshots and decision traces
+pickup_results/

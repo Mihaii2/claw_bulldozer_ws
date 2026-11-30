@@ -1,3 +1,5 @@
 numpy<2
 opencv-python<4.12
 ultralytics==8.4.203
+
+openai==3.46.0

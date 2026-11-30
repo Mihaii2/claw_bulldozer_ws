@@ -19,7 +19,7 @@
             <!-- Dual Camera Grid -->
             <section class="video-grid">
                 <!-- Primary Phone Feed -->
-                <div class="video-card">
+                <div class="video-card" id="phone-card">
                     <div class="video-header">
                         <span>📱 Primary Cam (Redmi Note 13)</span>
                         <span class="badge-live">LIVE</span>
@@ -43,12 +43,31 @@
 
             <!-- Sidebar Panel -->
             <aside class="sidebar">
+                <div class="card pickup-card">
+                    <h3>AI pickup</h3>
+                    <label>Execution <select id="pickup-mode"><option value="supervised">Approve each move</option><option value="automatic">Automatic · let it run</option></select></label>
+                    <label>Goal <textarea id="pickup-goal" maxlength="2000" placeholder="Pick up the blue water bottle"></textarea></label>
+                    <label>Connection <select id="pickup-backend"><option value="codex">Codex · ChatGPT login</option><option value="api">OpenAI API · separate billing</option></select></label>
+                    <label>Planner <select id="pickup-model"><option value="gpt-6-luna">GPT-6 Luna</option><option value="gpt-6.1-terra">GPT-6.1 Terra</option><option value="gpt-6.1-sol">GPT-6.1 Sol</option></select></label>
+                    <small>Fixed claw camera · joint positions unknown · manual controls always override · Space pauses automatic runs · automatic runs stop after 20 actions</small>
+                    <button id="pickup-start">Start planning</button><button id="pickup-pause">Pause</button><button id="pickup-stop" class="stop-button">STOP</button>
+                    <output id="pickup-status">Idle</output>
+                    <img id="pickup-observation" alt="Snapshot used for this proposal" hidden>
+                    <div id="pickup-proposal"></div>
+                    <button id="pickup-approve" disabled>Approve once (Space)</button>
+                    <label>Your correction or answer <textarea id="pickup-feedback" maxlength="2000" placeholder="The target is the bottle in the center. Take a short forward step."></textarea></label>
+                    <button id="pickup-feedback-send">Send feedback &amp; replan</button>
+                    <small>Typing alone does not send anything. Click Send feedback & replan to send your text and a fresh camera image. Your correction stays in later decisions. In approval mode, review and approve the new action separately.</small>
+                    <button id="pickup-replan">Try another action (no feedback)</button>
+                    <output id="pickup-feedback-status"></output>
+                    <details><summary>Recent actions</summary><div id="pickup-history"></div></details>
+                </div>
                 <div class="card">
                     <h3>Object detection</h3>
                     <label>Detection mode <select id="detection-mode"><option value="general">General objects</option><option value="text">Text prompts (YOLOE)</option></select></label>
                     <label id="prompt-label" hidden>Objects to find <input id="prompts" placeholder="blue water bottle, cup"><small>Separate targets with commas. Color and detail matching can be imperfect.</small></label>
                     <label id="model-label">Model <select id="model"><option>yolo26n.pt</option><option>yolo11n.pt</option></select></label>
-                    <label>Camera <select id="camera"><option value="phone">Phone</option><option value="claw">Claw</option></select></label>
+                    <label>Camera <select id="camera"><option value="claw">Claw</option><option value="phone">Phone</option></select></label>
                     <label>Device <select id="device"><option value="cuda:0">GPU</option><option value="cpu">CPU</option></select></label>
                     <label>Confidence <input id="confidence" type="number" min="0" max="1" step="0.05" value="0.25"></label>
                     <button id="start-detection">Apply / Start</button><button id="stop-detection">Stop</button>
@@ -83,5 +102,5 @@
             </aside>
         </main>
     </div>
-<script src="/static/vision.js"></script></body>
+<script src="/static/manual-focus.js?v=feedback2"></script><script src="/static/vision.js"></script><script src="/static/pickup.js?v=feedback2"></script></body>
 </html>

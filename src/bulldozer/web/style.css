@@ -205,3 +205,12 @@ kbd {
 
 .sidebar label[hidden] { display: none; }
 .sidebar small { display: block; font-size: .75rem; color: #94a3b8; }
+[hidden], .video-card[hidden] { display: none !important; }
+.video-grid { grid-template-columns: 1fr 1fr; }
+.pickup-card textarea { width: 100%; min-height: 55px; resize: vertical; background: #111827; color: #e2e8f0; border: 1px solid #475569; }
+.pickup-card button { margin: 5px 2px; padding: 5px 8px; cursor: pointer; }
+.pickup-card button:disabled { cursor: default; opacity: .5; }
+.pickup-card p { margin: 6px 0; font-size: .85rem; overflow-wrap: anywhere; }
+.pickup-card output { margin: 8px 0; }
+.pickup-card img { width: 100%; }
+.stop-button { background: #b91c1c; color: white; font-weight: bold; border: 0; }

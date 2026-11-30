@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 import sys
+import time
 import rclpy
 from rclpy.node import Node
-from std_msgs.msg import String
+from rclpy.executors import ExternalShutdownException
+from std_msgs.msg import String, Bool
 from pynput import keyboard
 
 BANNER = """
@@ -32,7 +34,11 @@ class BulldozerTeleop(Node):
         super().__init__('teleop_keyboard')
         self.drive_pub = self.create_publisher(String, '/bulldozer/drive_cmd', 10)
         self.arm_pub = self.create_publisher(String, '/bulldozer/arm_cmd', 10)
+        self.manual_drive_pub = self.create_publisher(String, '/bulldozer/manual/drive_cmd', 10)
+        self.manual_arm_pub = self.create_publisher(String, '/bulldozer/manual/arm_cmd', 10)
 
+        self.text_focus_until = 0.0
+        self.focus_sub = self.create_subscription(Bool, '/bulldozer/keyboard_text_focus', self.text_focus, 10)
         self.pressed_keys = set()
         self.last_drive_cmd = "STOP"
 
@@ -57,14 +63,28 @@ class BulldozerTeleop(Node):
         sys.stdout.write(f"\r[PUB DRIVE] -> {msg.data:20s}\n")
         sys.stdout.flush()
         
-        self.drive_pub.publish(msg)
+        # The cockpit arbitrates manual priority before forwarding to firmware.
+        # Standalone keyboard teleop still works if the cockpit is absent.
+        publisher = self.manual_drive_pub if self.manual_drive_pub.get_subscription_count() else self.drive_pub
+        publisher.publish(msg)
 
     def publish_arm(self, cmd_str: str):
         msg = String()
         msg.data = cmd_str
-        self.arm_pub.publish(msg)
+        publisher = self.manual_arm_pub if self.manual_arm_pub.get_subscription_count() else self.arm_pub
+        publisher.publish(msg)
+
+    def text_focus(self, msg):
+        self.text_focus_until = time.monotonic()+1.5 if msg.data else 0.0
+        if msg.data:
+            self.pressed_keys.clear()
+            if self.last_drive_cmd != 'STOP':
+                self.publish_drive('STOP')
+                self.last_drive_cmd = 'STOP'
 
     def on_press(self, key):
+        if time.monotonic() < self.text_focus_until:
+            return
         # Support both regular '1'/'2' and numpad keys
         key_str = None
         try:
@@ -123,6 +143,8 @@ class BulldozerTeleop(Node):
         return "STOP"
 
     def control_loop(self):
+        if time.monotonic() < self.text_focus_until:
+            self.pressed_keys.clear()
         current_drive = self.resolve_drive_cmd()
         if current_drive != "STOP":
             self.publish_drive(current_drive)
@@ -147,13 +169,13 @@ def main(args=None):
 
     try:
         rclpy.spin(teleop_node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
         teleop_node.publish_drive("STOP")
         listener.stop()
         teleop_node.destroy_node()
-        rclpy.shutdown()
+        rclpy.try_shutdown()
 
 if __name__ == '__main__':
     main()
