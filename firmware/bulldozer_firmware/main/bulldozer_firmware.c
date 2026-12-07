@@ -18,6 +18,9 @@
 #include "esp_timer.h"
 #include "driver/ledc.h"
 #include "driver/gpio.h"
+#include "driver/i2c.h"
+
+#include "vl53l5cx_api.h"
 
 #include <rcl/rcl.h>
 #include <rcl/error_handling.h>
@@ -26,6 +29,7 @@
 #include <rmw_microros/rmw_microros.h>
 
 #include <std_msgs/msg/string.h>
+#include <std_msgs/msg/int32.h>
 
 #define TAG "BULLDOZER_MICROROS"
 
@@ -36,6 +40,25 @@
 #define TARGET_PASS         "formula1"
 #define AGENT_IP            "10.42.0.1"
 #define AGENT_PORT          "8888"
+
+// ==========================================
+// === VL53L5CX ToF & Hard-Stop Settings ====
+// ==========================================
+#define TOF_I2C_PORT        I2C_NUM_0
+#define TOF_SDA_PIN         GPIO_NUM_25   // Red wire
+#define TOF_SCL_PIN         GPIO_NUM_32   // White wire
+#define TOF_I2C_FREQ_HZ     400000
+
+#define TOF_CREEP_MARGIN_MM 100           // Slow to 65% duty within LIMIT + 100 mm
+#define TOF_HYSTERESIS_MM   15            // Re-enable forward once > LIMIT + 15 mm
+#define TOF_DEBOUNCE_FRAMES 2             // Consecutive frames <= LIMIT to trigger
+
+static VL53L5CX_Configuration tof_dev;
+static VL53L5CX_ResultsData   tof_results;
+static volatile int16_t       latest_front_dist_mm  = -1;   // -1 = sensor not ready
+static volatile int16_t       forward_stop_limit_mm = 0;    // 0 = disabled
+static volatile bool          forward_blocked       = false;
+static volatile bool          moving_forward        = false;
 
 // ==========================================
 // === Hardware Pinout Configuration ========
@@ -76,7 +99,7 @@
 #define DUTY_100_PCT        255
 static int current_drive_duty = DUTY_100_PCT;
 
-#define DRIVE_TIMEOUT_US    160000 
+#define DRIVE_TIMEOUT_US    160000
 static int64_t last_drive_cmd_time = 0;
 static bool motors_active = false;
 
@@ -100,23 +123,18 @@ typedef struct {
     float max_step;
 } servo_channel_state_t;
 
-// Speed adjusted: Arms @ 75% (7.5f), Cup & Claw matching @ 10.0f
-// Cam servo initialized explicitly to 0.0f
 static servo_channel_state_t servo_cam   = { .target = 0.0f,   .current = 0.0f,   .max_step = 32.0f };
 static servo_channel_state_t servo_arm_l = { .target = 99.6f,  .current = 99.6f,  .max_step = 7.5f };
 static servo_channel_state_t servo_arm_r = { .target = 69.2f,  .current = 69.2f,  .max_step = 7.5f };
 static servo_channel_state_t servo_cup   = { .target = 90.0f,  .current = 90.0f,  .max_step = 10.0f };
 static servo_channel_state_t servo_claw  = { .target = 90.0f,  .current = 90.0f,  .max_step = 10.0f };
 
-// User Memorized Intentions
 static float intent_cam          = 0.0f;
 static float intent_cup          = 90.0f;
 static float intent_claw         = 90.0f;
 static float current_arm_percent = 40.0f;
 
-// Delay gate initialized to 1 so 0 deg is immediately active on boot
 static int64_t cam_clearance_ready_time = 1;
-
 static portMUX_TYPE angle_mux = portMUX_INITIALIZER_UNLOCKED;
 
 static EventGroupHandle_t wifi_event_group;
@@ -140,7 +158,6 @@ static void set_motor_speeds(int left_pwm, int right_pwm) {
     if (right_pwm > 255) right_pwm = 255;
     if (right_pwm < -255) right_pwm = -255;
 
-    // LEFT TRACK: IN1 (CH5), IN2 (CH6) - Both are hardware PWM
     if (left_pwm >= 0) {
         ledc_set_duty(LEDC_LOW_SPEED_MODE, CH_MOT_L_IN1, left_pwm);
         ledc_set_duty(LEDC_LOW_SPEED_MODE, CH_MOT_L_IN2, 0);
@@ -149,7 +166,6 @@ static void set_motor_speeds(int left_pwm, int right_pwm) {
         ledc_set_duty(LEDC_LOW_SPEED_MODE, CH_MOT_L_IN2, -left_pwm);
     }
 
-    // RIGHT TRACK: IN3 (CH7 PWM), IN4 (GPIO 19 Digital Level)
     if (right_pwm == 0) {
         ledc_set_duty(LEDC_LOW_SPEED_MODE, CH_MOT_R_IN3, 0);
         gpio_set_level(MOTOR_R_IN4, 0);
@@ -171,6 +187,7 @@ static void set_motor_speeds(int left_pwm, int right_pwm) {
         motors_active = true;
     } else {
         motors_active = false;
+        moving_forward = false;
     }
 }
 
@@ -180,6 +197,19 @@ static void drive_stop(void) {
 
 static void handle_drive_action(char *action_str) {
     if (action_str == NULL || strlen(action_str) == 0) return;
+
+    // Configure hardware forward stop limit: "LIMIT:50" or "LIMIT:0" (off)
+    if (strncmp(action_str, "LIMIT:", 6) == 0) {
+        int lim = atoi(action_str + 6);
+        if (lim < 0) lim = 0;
+        if (lim > 2000) lim = 2000;
+        forward_stop_limit_mm = (int16_t)lim;
+        if (lim == 0) {
+            forward_blocked = false;
+        }
+        ESP_LOGI(TAG, "TOF forward hard-stop limit set to: %d mm", lim);
+        return;
+    }
 
     if (strcmp(action_str, "STOP") == 0) {
         drive_stop();
@@ -199,24 +229,47 @@ static void handle_drive_action(char *action_str) {
     }
 
     char *cmd = action_str;
+    bool is_fwd_cmd = (strcmp(cmd, "FORWARD") == 0 ||
+                       strcmp(cmd, "FWD_LEFT") == 0 ||
+                       strcmp(cmd, "FWD_RIGHT") == 0);
+
+    if (is_fwd_cmd) {
+        if (forward_blocked) {
+            drive_stop();
+            return;
+        }
+        int16_t lim = forward_stop_limit_mm;
+        int16_t dist = latest_front_dist_mm;
+        if (lim > 0 && dist > 0 && dist <= (lim + TOF_CREEP_MARGIN_MM) && duty > DUTY_65_PCT) {
+            duty = DUTY_65_PCT;
+        }
+    }
 
     ESP_LOGI(TAG, "CMD: %s | DUTY: %d", cmd, duty);
 
     if (strcmp(cmd, "FORWARD") == 0) {
+        moving_forward = true;
         set_motor_speeds(duty, -duty);
     } else if (strcmp(cmd, "REVERSE") == 0) {
+        moving_forward = false;
         set_motor_speeds(-duty, duty);
     } else if (strcmp(cmd, "SPIN_LEFT") == 0) {
+        moving_forward = false;
         set_motor_speeds(duty, duty);
     } else if (strcmp(cmd, "SPIN_RIGHT") == 0) {
+        moving_forward = false;
         set_motor_speeds(-duty, -duty);
     } else if (strcmp(cmd, "FWD_LEFT") == 0) {
+        moving_forward = true;
         set_motor_speeds(duty, 0);
     } else if (strcmp(cmd, "FWD_RIGHT") == 0) {
+        moving_forward = true;
         set_motor_speeds(0, -duty);
     } else if (strcmp(cmd, "REV_LEFT") == 0) {
+        moving_forward = false;
         set_motor_speeds(-duty, 0);
     } else if (strcmp(cmd, "REV_RIGHT") == 0) {
+        moving_forward = false;
         set_motor_speeds(0, duty);
     }
 }
@@ -243,7 +296,6 @@ static float calc_smooth_claw_max(float arm_pct, float cam_deg) {
     else if (arm_pct <= 100.0f) max_c = lerp(100.0f, 90.0f, (arm_pct - 90.0f) / (100.0f - 90.0f));
     else max_c = 90.0f;
 
-    // 25% less restrictive: allow 25% of the restricted headroom back
     if (is_cam_in_lenient_zone(cam_deg)) {
         max_c += (180.0f - max_c) * 0.25f;
     }
@@ -258,7 +310,6 @@ static float calc_smooth_cup_min(float arm_pct, float cam_deg) {
     else if (arm_pct <= 100.0f) min_c = lerp(55.0f, 60.0f, (arm_pct - 90.0f) / 10.0f);
     else min_c = 60.0f;
 
-    // 25% less restrictive: lower the minimum elevation floor by 25%
     if (is_cam_in_lenient_zone(cam_deg)) {
         min_c *= 0.75f;
     }
@@ -289,15 +340,12 @@ static void govern_joint_limits_smooth(int64_t now_us) {
     float arm = current_arm_percent;
     float cam = servo_cam.current;
 
-    // 1. Cup/Wrist Continuous Enforcement
     float min_cup = calc_smooth_cup_min(arm, cam);
     servo_cup.target = (intent_cup < min_cup) ? min_cup : intent_cup;
 
-    // 2. Claw Continuous Enforcement
     float max_claw = calc_smooth_claw_max(arm, cam);
     servo_claw.target = (intent_claw > max_claw) ? max_claw : intent_claw;
 
-    // 3. Phone / Cam Tilt Domain Protection & Delayed Auto-Restoration
     float low_max, high_min;
     calc_smooth_phone_intervals(arm, &low_max, &high_min);
 
@@ -373,14 +421,12 @@ static bool check_and_apply_arm_percent(float target_pct) {
     taskENTER_CRITICAL(&angle_mux);
     float cur_cam = servo_cam.current;
 
-    // Hard ceiling: if phone is in the danger zone, arm CANNOT go above 70%
     if (cur_cam >= 115.0f && cur_cam <= 145.0f) {
         if (target_pct > 70.0f) {
             target_pct = 70.0f;
         }
     }
 
-    // Corridor ceiling: if phone is in the interpolated forbidden band, clamp to 70%
     if (target_pct > 70.0f) {
         float low_max, high_min;
         calc_smooth_phone_intervals(target_pct, &low_max, &high_min);
@@ -447,7 +493,6 @@ static void init_actuators(void) {
     float start_arm_l = arm_cal.arm_l_down - 0.40f * (arm_cal.arm_l_down - arm_cal.arm_l_up);
     float start_arm_r = arm_cal.arm_r_down + 0.40f * (arm_cal.arm_r_up - arm_cal.arm_r_down);
 
-    // Initial hardware duty configured explicitly to 0.0f (opposite of 180 deg)
     ledc_channel_config_t servos[] = {
         { .gpio_num = CAM_SERVO_PIN,   .channel = CH_SERVO_CAM,   .duty = angle_to_ticks(0.0f) },
         { .gpio_num = ARM_L_SERVO_PIN, .channel = CH_SERVO_ARM_L, .duty = angle_to_ticks(start_arm_l) },
@@ -488,12 +533,115 @@ static void init_actuators(void) {
     gpio_config(&io_conf);
     gpio_set_level(MOTOR_R_IN4, 0);
 
-    // Initial raw PWM output explicitly applied at 0.0f
     apply_raw_servo(CH_SERVO_CAM, 0.0f);
     apply_raw_servo(CH_SERVO_ARM_L, start_arm_l);
     apply_raw_servo(CH_SERVO_ARM_R, start_arm_r);
     apply_raw_servo(CH_SERVO_CUP, 90.0f);
     apply_raw_servo(CH_SERVO_CLAW, 90.0f);
+}
+
+// ============================================================
+// === VL53L5CX ToF Ranging & Hard-Stop Reflex Task ===========
+// ============================================================
+static int16_t get_front_distance_mm(const VL53L5CX_ResultsData *res) {
+    int16_t min1 = 4000, min2 = 4000;
+
+    // Center crop: rows 1..4 (skip bottom floor rows), cols 2..5 (middle 4)
+    for (int r = 1; r <= 4; r++) {
+        for (int c = 2; c <= 5; c++) {
+            int idx = (r * 8 + c) * VL53L5CX_NB_TARGET_PER_ZONE;
+            uint8_t st = res->target_status[idx];
+            int16_t d  = res->distance_mm[idx];
+
+            if ((st == 5 || st == 9) && d > 15) {
+                if (d < min1) {
+                    min2 = min1;
+                    min1 = d;
+                } else if (d < min2) {
+                    min2 = d;
+                }
+            }
+        }
+    }
+    return min2;
+}
+
+static void tof_task(void *pvParameters) {
+    i2c_config_t i2c_conf = {
+        .mode = I2C_MODE_MASTER,
+        .sda_io_num = TOF_SDA_PIN,
+        .scl_io_num = TOF_SCL_PIN,
+        .sda_pullup_en = GPIO_PULLUP_ENABLE,
+        .scl_pullup_en = GPIO_PULLUP_ENABLE,
+        .master.clk_speed = TOF_I2C_FREQ_HZ,
+    };
+
+    if (i2c_param_config(TOF_I2C_PORT, &i2c_conf) != ESP_OK ||
+        i2c_driver_install(TOF_I2C_PORT, i2c_conf.mode, 0, 0, 0) != ESP_OK) {
+        ESP_LOGE(TAG, "VL53L5CX I2C init failed; disabling ToF task");
+        vTaskDelete(NULL);
+        return;
+    }
+
+    tof_dev.platform.address = VL53L5CX_DEFAULT_I2C_ADDRESS;
+    tof_dev.platform.port    = TOF_I2C_PORT;
+
+    uint8_t isAlive = 0;
+    if (vl53l5cx_is_alive(&tof_dev, &isAlive) != 0 || !isAlive) {
+        ESP_LOGW(TAG, "VL53L5CX not detected on I2C (SDA=%d, SCL=%d); continuing without ToF",
+                 TOF_SDA_PIN, TOF_SCL_PIN);
+        vTaskDelete(NULL);
+        return;
+    }
+
+    ESP_LOGI(TAG, "VL53L5CX detected. Uploading firmware (~2s)...");
+    if (vl53l5cx_init(&tof_dev) != 0) {
+        ESP_LOGE(TAG, "VL53L5CX ULD init failed");
+        vTaskDelete(NULL);
+        return;
+    }
+
+    uint8_t status = vl53l5cx_set_resolution(&tof_dev, VL53L5CX_RESOLUTION_8X8);
+    status |= vl53l5cx_set_ranging_frequency_hz(&tof_dev, 10);
+    if (status != 0) {
+        ESP_LOGE(TAG, "VL53L5CX config failed (status=%u)", status);
+        vTaskDelete(NULL);
+        return;
+    }
+
+    vl53l5cx_start_ranging(&tof_dev);
+    ESP_LOGI(TAG, "VL53L5CX 8x8 @ 10Hz active.");
+
+    int close_hits = 0;
+    while (1) {
+        uint8_t isReady = 0;
+        if (vl53l5cx_check_data_ready(&tof_dev, &isReady) == 0 && isReady) {
+            if (vl53l5cx_get_ranging_data(&tof_dev, &tof_results) == 0) {
+                int16_t dist = get_front_distance_mm(&tof_results);
+                latest_front_dist_mm = dist;
+
+                int16_t lim = forward_stop_limit_mm;
+                if (lim <= 0) {
+                    close_hits = 0;
+                    forward_blocked = false;
+                } else if (dist <= lim) {
+                    if (++close_hits >= TOF_DEBOUNCE_FRAMES) {
+                        if (!forward_blocked) {
+                            ESP_LOGW(TAG, "HARD STOP triggered: %d mm <= %d mm", dist, lim);
+                        }
+                        forward_blocked = true;
+                    }
+                } else if (dist > lim + TOF_HYSTERESIS_MM) {
+                    close_hits = 0;
+                    if (forward_blocked) {
+                        ESP_LOGI(TAG, "Hard stop cleared: %d mm", dist);
+                    }
+                    forward_blocked = false;
+                }
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
 }
 
 // ----------------------------------------------------
@@ -588,8 +736,12 @@ static void wifi_init_sta(void) {
 
 void safety_watchdog_task(void *pvParameters) {
     while (1) {
-        if (motors_active && (esp_timer_get_time() - last_drive_cmd_time > DRIVE_TIMEOUT_US)) {
-            drive_stop();
+        if (motors_active) {
+            bool timed_out = (esp_timer_get_time() - last_drive_cmd_time > DRIVE_TIMEOUT_US);
+            bool hit_limit = (moving_forward && forward_blocked);
+            if (timed_out || hit_limit) {
+                drive_stop();
+            }
         }
         vTaskDelay(pdMS_TO_TICKS(10));
     }
@@ -600,13 +752,15 @@ void micro_ros_task(void * arg) {
     rclc_support_t support;
     rcl_init_options_t init_options;
     rcl_node_t node;
-    
+
     rcl_subscription_t cmd_drive_sub;
     rcl_subscription_t cmd_arm_sub;
+    rcl_publisher_t tof_pub;
     rclc_executor_t executor;
-    
+
     std_msgs__msg__String drive_msg;
     std_msgs__msg__String arm_msg;
+    std_msgs__msg__Int32 tof_msg;
     char drive_buffer[32];
     char arm_buffer[32];
 
@@ -655,16 +809,29 @@ void micro_ros_task(void * arg) {
             ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, String),
             "/bulldozer/arm_cmd"));
 
+        ESP_ERROR_CHECK(rclc_publisher_init_default(
+            &tof_pub, &node,
+            ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Int32),
+            "/bulldozer/front_dist_mm"));
+
         ESP_ERROR_CHECK(rclc_executor_init(&executor, &support.context, 2, &allocator));
         ESP_ERROR_CHECK(rclc_executor_add_subscription(&executor, &cmd_drive_sub, &drive_msg, &drive_callback, ON_NEW_DATA));
         ESP_ERROR_CHECK(rclc_executor_add_subscription(&executor, &cmd_arm_sub, &arm_msg, &arm_callback, ON_NEW_DATA));
 
-        ESP_LOGI(TAG, "micro-ROS Ready: /bulldozer/drive_cmd & /bulldozer/arm_cmd active");
+        ESP_LOGI(TAG, "micro-ROS Ready: drive_cmd, arm_cmd, front_dist_mm active");
 
         uint32_t ping_counter = 0;
+        uint32_t tof_pub_counter = 0;
         while (1) {
             rcl_ret_t rc = rclc_executor_spin_some(&executor, RCL_MS_TO_NS(10));
             if (rc != RCL_RET_OK && rc != RCL_RET_TIMEOUT) break;
+
+            // Publish front distance at ~10 Hz
+            if (++tof_pub_counter >= 10) {
+                tof_pub_counter = 0;
+                tof_msg.data = (int32_t)latest_front_dist_mm;
+                (void)rcl_publish(&tof_pub, &tof_msg, NULL);
+            }
 
             if (++ping_counter >= 200) {
                 ping_counter = 0;
@@ -679,6 +846,7 @@ void micro_ros_task(void * arg) {
 
         drive_stop();
         (void)rclc_executor_fini(&executor);
+        (void)rcl_publisher_fini(&tof_pub, &node);
         (void)rcl_subscription_fini(&cmd_drive_sub, &node);
         (void)rcl_subscription_fini(&cmd_arm_sub, &node);
         (void)rcl_node_fini(&node);
@@ -701,5 +869,6 @@ void app_main(void) {
 
     xTaskCreatePinnedToCore(servo_smoothing_task, "servo_slew", 2048, NULL, 6, NULL, 1);
     xTaskCreatePinnedToCore(safety_watchdog_task, "watchdog", 2048, NULL, 10, NULL, 1);
+    xTaskCreatePinnedToCore(tof_task, "tof_task", 4096, NULL, 4, NULL, 1);
     xTaskCreatePinnedToCore(micro_ros_task, "uros_task", 4096 * 4, NULL, 5, NULL, 0);
 }

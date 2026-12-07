@@ -84,6 +84,28 @@
                         <span>Last Cmd</span>
                         <b id="last-cmd" style="color: #f59e0b;">STOP</b>
                     </div>
+                    <div class="telemetry-row">
+                        <span>Front ToF</span>
+                        <span>
+                            <b id="tof-dist">-- mm</b>
+                            <span id="tof-blocked" style="color:#ef4444; font-weight:bold; margin-left:6px;" hidden>BLOCKED</span>
+                        </span>
+                    </div>
+                    <hr>
+                    <label style="display:block; margin-top:6px;">
+                        Forward hard-stop (mm, 0 = off)
+                        <div style="display:flex; gap:6px; margin-top:4px;">
+                            <input id="tof-limit-input" type="number" min="0" max="2000" step="10" value="0" style="width:80px;">
+                            <button id="tof-limit-apply" type="button">Set</button>
+                            <button id="tof-limit-off" type="button">Off</button>
+                        </div>
+                    </label>
+                    <div style="display:flex; gap:4px; margin-top:6px;">
+                        <button class="tof-preset" data-mm="50" type="button">50</button>
+                        <button class="tof-preset" data-mm="80" type="button">80</button>
+                        <button class="tof-preset" data-mm="120" type="button">120</button>
+                    </div>
+                    <small id="tof-limit-status">Limit: OFF</small>
                 </div>
 
                 <div class="card guide-card">
@@ -102,5 +124,5 @@
             </aside>
         </main>
     </div>
-<script src="/static/manual-focus.js?v=feedback2"></script><script src="/static/vision.js"></script><script src="/static/pickup.js?v=feedback2"></script></body>
+<script src="/static/manual-focus.js?v=feedback2"></script><script src="/static/vision.js"></script><script src="/static/pickup.js?v=feedback2"></script><script src="/static/tof.js"></script></body>
 </html>

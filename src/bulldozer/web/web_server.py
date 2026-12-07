@@ -1,8 +1,9 @@
 import os
+import time
 import rclpy
 from rclpy.node import Node
 from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
-from std_msgs.msg import String, Bool
+from std_msgs.msg import String, Bool, Int32
 from fastapi import FastAPI
 from fastapi.responses import StreamingResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -99,6 +100,39 @@ class TeleopBridge(Node):
             for kind, topic in (('drive', '/bulldozer/manual/drive_cmd'),
                                 ('arm', '/bulldozer/manual/arm_cmd'))]
 
+        self.tof_lock = threading.Lock()
+        self.tof_dist_mm = None
+        self.tof_updated_at = 0.0
+        self.tof_limit_mm = 0
+        self.tof_sub = self.create_subscription(
+            Int32, '/bulldozer/front_dist_mm', self._tof_callback, 10)
+
+    def _tof_callback(self, msg):
+        with self.tof_lock:
+            self.tof_dist_mm = int(msg.data)
+            self.tof_updated_at = time.time()
+
+    def set_tof_limit(self, limit_mm: int):
+        limit_mm = max(0, min(2000, int(limit_mm)))
+        with self.tof_lock:
+            self.tof_limit_mm = limit_mm
+        # Publish directly so changing the safety limit does not abort AI pickup
+        self.send_drive(f'LIMIT:{limit_mm}')
+
+    def tof_status(self):
+        with self.tof_lock:
+            dist = self.tof_dist_mm
+            lim = self.tof_limit_mm
+            stale = (time.time() - self.tof_updated_at) > 2.0
+        ready = (dist is not None) and (dist >= 0) and (not stale)
+        blocked = ready and (lim > 0) and (dist <= lim)
+        return {
+            'distance_mm': dist if ready else None,
+            'limit_mm': lim,
+            'blocked': blocked,
+            'stale': stale,
+        }
+
     def manual_callback(self, kind):
         def callback(msg):
             self.manual_command(kind, msg.data)
@@ -134,6 +168,19 @@ class TeleopBridge(Node):
 def keyboard_text_focus(body: dict):
     bridge.focus_pub.publish(Bool(data=bool(body.get('focused', False))))
     return {'ok': True}
+
+@app.get('/api/tof')
+def tof_status():
+    return bridge.tof_status()
+
+@app.post('/api/tof/limit')
+def tof_set_limit(body: dict):
+    try:
+        limit_mm = int(body.get('limit_mm', 0))
+    except (ValueError, TypeError):
+        raise HTTPException(400, 'limit_mm must be an integer (0 to 2000)')
+    bridge.set_tof_limit(limit_mm)
+    return bridge.tof_status()
 
 @app.get('/api/pickup')
 def pickup_status():
