@@ -10,6 +10,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
+#include "freertos/semphr.h"
 #include "esp_system.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
@@ -49,7 +50,7 @@
 #define TOF_SCL_PIN         GPIO_NUM_32   // White wire
 #define TOF_I2C_FREQ_HZ     400000
 
-#define TOF_CREEP_MARGIN_MM 100           // Slow to 65% duty within LIMIT + 100 mm
+#define TOF_CREEP_MARGIN_MM 100           // Auto-creep within LIMIT + 100 mm
 #define TOF_HYSTERESIS_MM   15            // Re-enable forward once > LIMIT + 15 mm
 #define TOF_DEBOUNCE_FRAMES 2             // Consecutive frames <= LIMIT to trigger
 
@@ -58,7 +59,6 @@ static VL53L5CX_ResultsData   tof_results;
 static volatile int16_t       latest_front_dist_mm  = -1;   // -1 = sensor not ready
 static volatile int16_t       forward_stop_limit_mm = 0;    // 0 = disabled
 static volatile bool          forward_blocked       = false;
-static volatile bool          moving_forward        = false;
 
 // ==========================================
 // === Hardware Pinout Configuration ========
@@ -90,18 +90,41 @@ static volatile bool          moving_forward        = false;
 #define SERVO_FREQ_HZ       50
 #define SERVO_DUTY_RES      LEDC_TIMER_14_BIT
 
-#define MOTOR_FREQ_HZ       1000
+// Lower PWM frequency (200 Hz) improves low-speed torque on DC gearmotors
+#define MOTOR_FREQ_HZ       200
 #define MOTOR_DUTY_RES      LEDC_TIMER_8_BIT
 #define MOTOR_MAX_DUTY      255
 
-// 2-Gear Configuration
-#define DUTY_65_PCT         166
-#define DUTY_100_PCT        255
-static int current_drive_duty = DUTY_100_PCT;
+// 3-Gear & Pulsed Creep Tuning
+#define DUTY_GEAR1_PCT      166           // Gear 1 (~65%)
+#define DUTY_GEAR2_PCT      255           // Gear 2 (100%)
+#define CREEP_DUTY_THRESH   120           // Incoming duty <= 120 activates Gear 3 creep
+
+#define CREEP_PULSE_DUTY    155           // Straight pulse strength (raise to ~170 if it stalls)
+#define CREEP_SPIN_DUTY     180           // Skid-steer turn pulse strength
+#define CREEP_ON_MS         65            // Pulse ON duration (lower = smaller steps)
+#define CREEP_OFF_MS        135           // Active-brake pause between pulses
+#define BRAKE_HOLD_MS       100           // Active-brake duration on every stop
 
 #define DRIVE_TIMEOUT_US    160000
-static int64_t last_drive_cmd_time = 0;
-static bool motors_active = false;
+
+static int current_drive_duty = DUTY_GEAR2_PCT;
+static bool creep_gear_locked = false;
+
+static SemaphoreHandle_t motor_mutex = NULL;
+static int64_t last_drive_cmd_time   = 0;
+static bool    motors_active         = false;
+static bool    moving_forward        = false;
+
+// Pulsed creep & active brake state
+static bool    creep_driving         = false;
+static int     creep_target_l        = 0;
+static int     creep_target_r        = 0;
+static bool    creep_in_pulse        = false;
+static int64_t creep_phase_start_us  = 0;
+
+static bool    braking_active        = false;
+static int64_t brake_end_time_us     = 0;
 
 typedef struct {
     float arm_l_down;
@@ -152,7 +175,10 @@ static void apply_raw_servo(ledc_channel_t ch, float angle) {
     ledc_update_duty(LEDC_LOW_SPEED_MODE, ch);
 }
 
-static void set_motor_speeds(int left_pwm, int right_pwm) {
+// ============================================================
+// === Low-Level Motor PWM, Coast & Active Brake ==============
+// ============================================================
+static void apply_motor_pwm_raw(int left_pwm, int right_pwm) {
     if (left_pwm > 255) left_pwm = 255;
     if (left_pwm < -255) left_pwm = -255;
     if (right_pwm > 255) right_pwm = 255;
@@ -181,18 +207,50 @@ static void set_motor_speeds(int left_pwm, int right_pwm) {
     ledc_update_duty(LEDC_LOW_SPEED_MODE, CH_MOT_L_IN1);
     ledc_update_duty(LEDC_LOW_SPEED_MODE, CH_MOT_L_IN2);
     ledc_update_duty(LEDC_LOW_SPEED_MODE, CH_MOT_R_IN3);
+}
 
-    if (left_pwm != 0 || right_pwm != 0) {
-        last_drive_cmd_time = esp_timer_get_time();
-        motors_active = true;
-    } else {
-        motors_active = false;
-        moving_forward = false;
+static void apply_motor_coast_raw(void) {
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, CH_MOT_L_IN1, 0);
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, CH_MOT_L_IN2, 0);
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, CH_MOT_R_IN3, 0);
+    gpio_set_level(MOTOR_R_IN4, 0);
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, CH_MOT_L_IN1);
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, CH_MOT_L_IN2);
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, CH_MOT_R_IN3);
+}
+
+// Active electromagnetic brake: both H-bridge inputs HIGH on each track
+static void apply_motor_brake_raw(void) {
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, CH_MOT_L_IN1, 255);
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, CH_MOT_L_IN2, 255);
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, CH_MOT_R_IN3, 255);
+    gpio_set_level(MOTOR_R_IN4, 1);
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, CH_MOT_L_IN1);
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, CH_MOT_L_IN2);
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, CH_MOT_R_IN3);
+}
+
+static void engage_active_brake_locked(int64_t now_us) {
+    bool was_moving = motors_active;
+    motors_active  = false;
+    moving_forward = false;
+    creep_driving  = false;
+    creep_target_l = 0;
+    creep_target_r = 0;
+
+    if (was_moving) {
+        apply_motor_brake_raw();
+        braking_active    = true;
+        brake_end_time_us = now_us + (int64_t)BRAKE_HOLD_MS * 1000;
+    } else if (!braking_active) {
+        apply_motor_coast_raw();
     }
 }
 
 static void drive_stop(void) {
-    set_motor_speeds(0, 0);
+    xSemaphoreTake(motor_mutex, portMAX_DELAY);
+    engage_active_brake_locked(esp_timer_get_time());
+    xSemaphoreGive(motor_mutex);
 }
 
 static void handle_drive_action(char *action_str) {
@@ -211,12 +269,33 @@ static void handle_drive_action(char *action_str) {
         return;
     }
 
+    // Explicit gear switch: "GEAR:1", "GEAR:2", "GEAR:3" (Creep)
+    if (strncmp(action_str, "GEAR:", 5) == 0) {
+        int gear = atoi(action_str + 5);
+        xSemaphoreTake(motor_mutex, portMAX_DELAY);
+        if (gear == 3) {
+            creep_gear_locked = true;
+            ESP_LOGI(TAG, "Gear 3 (CREEP) enabled");
+        } else if (gear == 1) {
+            creep_gear_locked = false;
+            current_drive_duty = DUTY_GEAR1_PCT;
+            ESP_LOGI(TAG, "Gear 1 (65%%) enabled");
+        } else if (gear == 2) {
+            creep_gear_locked = false;
+            current_drive_duty = DUTY_GEAR2_PCT;
+            ESP_LOGI(TAG, "Gear 2 (100%%) enabled");
+        }
+        xSemaphoreGive(motor_mutex);
+        return;
+    }
+
     if (strcmp(action_str, "STOP") == 0) {
         drive_stop();
         return;
     }
 
     int duty = current_drive_duty;
+    bool duty_explicit_creep = false;
 
     char *colon_ptr = strchr(action_str, ':');
     if (colon_ptr != NULL) {
@@ -225,6 +304,9 @@ static void handle_drive_action(char *action_str) {
         if (parsed_duty > 0 && parsed_duty <= 255) {
             duty = parsed_duty;
             current_drive_duty = parsed_duty;
+            if (parsed_duty <= CREEP_DUTY_THRESH) {
+                duty_explicit_creep = true;
+            }
         }
     }
 
@@ -232,46 +314,66 @@ static void handle_drive_action(char *action_str) {
     bool is_fwd_cmd = (strcmp(cmd, "FORWARD") == 0 ||
                        strcmp(cmd, "FWD_LEFT") == 0 ||
                        strcmp(cmd, "FWD_RIGHT") == 0);
+    bool is_turn_cmd = (strcmp(cmd, "SPIN_LEFT") == 0 ||
+                        strcmp(cmd, "SPIN_RIGHT") == 0 ||
+                        strcmp(cmd, "FWD_LEFT") == 0 ||
+                        strcmp(cmd, "FWD_RIGHT") == 0 ||
+                        strcmp(cmd, "REV_LEFT") == 0 ||
+                        strcmp(cmd, "REV_RIGHT") == 0);
 
-    if (is_fwd_cmd) {
-        if (forward_blocked) {
-            drive_stop();
-            return;
-        }
-        int16_t lim = forward_stop_limit_mm;
-        int16_t dist = latest_front_dist_mm;
-        if (lim > 0 && dist > 0 && dist <= (lim + TOF_CREEP_MARGIN_MM) && duty > DUTY_65_PCT) {
-            duty = DUTY_65_PCT;
-        }
+    // Direction signs: left/right in {-1, 0, +1}
+    int dir_l = 0, dir_r = 0;
+    if      (strcmp(cmd, "FORWARD") == 0)    { dir_l =  1; dir_r = -1; }
+    else if (strcmp(cmd, "REVERSE") == 0)    { dir_l = -1; dir_r =  1; }
+    else if (strcmp(cmd, "SPIN_LEFT") == 0)  { dir_l =  1; dir_r =  1; }
+    else if (strcmp(cmd, "SPIN_RIGHT") == 0) { dir_l = -1; dir_r = -1; }
+    else if (strcmp(cmd, "FWD_LEFT") == 0)   { dir_l =  1; dir_r =  0; }
+    else if (strcmp(cmd, "FWD_RIGHT") == 0)  { dir_l =  0; dir_r = -1; }
+    else if (strcmp(cmd, "REV_LEFT") == 0)   { dir_l = -1; dir_r =  0; }
+    else if (strcmp(cmd, "REV_RIGHT") == 0)  { dir_l =  0; dir_r =  1; }
+    else return;
+
+    int16_t lim  = forward_stop_limit_mm;
+    int16_t dist = latest_front_dist_mm;
+    bool in_tof_creep = (is_fwd_cmd && lim > 0 && dist > 0 && dist <= (lim + TOF_CREEP_MARGIN_MM));
+
+    xSemaphoreTake(motor_mutex, portMAX_DELAY);
+    int64_t now = esp_timer_get_time();
+
+    if (is_fwd_cmd && forward_blocked) {
+        engage_active_brake_locked(now);
+        xSemaphoreGive(motor_mutex);
+        return;
     }
 
-    ESP_LOGI(TAG, "CMD: %s | DUTY: %d", cmd, duty);
+    bool use_creep = creep_gear_locked || duty_explicit_creep || in_tof_creep;
+    last_drive_cmd_time = now;
+    moving_forward      = is_fwd_cmd;
+    motors_active       = true;
+    braking_active      = false;
 
-    if (strcmp(cmd, "FORWARD") == 0) {
-        moving_forward = true;
-        set_motor_speeds(duty, -duty);
-    } else if (strcmp(cmd, "REVERSE") == 0) {
-        moving_forward = false;
-        set_motor_speeds(-duty, duty);
-    } else if (strcmp(cmd, "SPIN_LEFT") == 0) {
-        moving_forward = false;
-        set_motor_speeds(duty, duty);
-    } else if (strcmp(cmd, "SPIN_RIGHT") == 0) {
-        moving_forward = false;
-        set_motor_speeds(-duty, -duty);
-    } else if (strcmp(cmd, "FWD_LEFT") == 0) {
-        moving_forward = true;
-        set_motor_speeds(duty, 0);
-    } else if (strcmp(cmd, "FWD_RIGHT") == 0) {
-        moving_forward = true;
-        set_motor_speeds(0, -duty);
-    } else if (strcmp(cmd, "REV_LEFT") == 0) {
-        moving_forward = false;
-        set_motor_speeds(-duty, 0);
-    } else if (strcmp(cmd, "REV_RIGHT") == 0) {
-        moving_forward = false;
-        set_motor_speeds(0, duty);
+    if (use_creep) {
+        int pulse_duty = is_turn_cmd ? CREEP_SPIN_DUTY : CREEP_PULSE_DUTY;
+        int target_l   = dir_l * pulse_duty;
+        int target_r   = dir_r * pulse_duty;
+
+        // Start a fresh pulse immediately on first press or direction change
+        if (!creep_driving || target_l != creep_target_l || target_r != creep_target_r) {
+            creep_driving        = true;
+            creep_target_l       = target_l;
+            creep_target_r       = target_r;
+            creep_in_pulse       = true;
+            creep_phase_start_us = now;
+            apply_motor_pwm_raw(creep_target_l, creep_target_r);
+            ESP_LOGI(TAG, "CREEP: %s | PULSE_DUTY: %d", cmd, pulse_duty);
+        }
+    } else {
+        creep_driving = false;
+        apply_motor_pwm_raw(dir_l * duty, dir_r * duty);
+        ESP_LOGI(TAG, "CMD: %s | DUTY: %d", cmd, duty);
     }
+
+    xSemaphoreGive(motor_mutex);
 }
 
 // ============================================================
@@ -472,6 +574,9 @@ static bool check_and_apply_cam_intent(float target_deg) {
 }
 
 static void init_actuators(void) {
+    motor_mutex = xSemaphoreCreateMutex();
+    configASSERT(motor_mutex != NULL);
+
     ledc_timer_config_t servo_t = {
         .speed_mode       = LEDC_LOW_SPEED_MODE,
         .timer_num        = SERVO_TIMER,
@@ -734,15 +839,37 @@ static void wifi_init_sta(void) {
     ESP_LOGI(TAG, "Wi-Fi Connected successfully.");
 }
 
+// Handles watchdog timeout, ToF hard-stop, pulsed creep cycling, and brake release
 void safety_watchdog_task(void *pvParameters) {
     while (1) {
+        int64_t now = esp_timer_get_time();
+
+        xSemaphoreTake(motor_mutex, portMAX_DELAY);
+
         if (motors_active) {
-            bool timed_out = (esp_timer_get_time() - last_drive_cmd_time > DRIVE_TIMEOUT_US);
+            bool timed_out = (now - last_drive_cmd_time > DRIVE_TIMEOUT_US);
             bool hit_limit = (moving_forward && forward_blocked);
+
             if (timed_out || hit_limit) {
-                drive_stop();
+                engage_active_brake_locked(now);
+            } else if (creep_driving) {
+                int64_t elapsed_ms = (now - creep_phase_start_us) / 1000;
+                if (creep_in_pulse && elapsed_ms >= CREEP_ON_MS) {
+                    creep_in_pulse       = false;
+                    creep_phase_start_us = now;
+                    apply_motor_brake_raw();
+                } else if (!creep_in_pulse && elapsed_ms >= CREEP_OFF_MS) {
+                    creep_in_pulse       = true;
+                    creep_phase_start_us = now;
+                    apply_motor_pwm_raw(creep_target_l, creep_target_r);
+                }
             }
+        } else if (braking_active && now >= brake_end_time_us) {
+            braking_active = false;
+            apply_motor_coast_raw();
         }
+
+        xSemaphoreGive(motor_mutex);
         vTaskDelay(pdMS_TO_TICKS(10));
     }
 }
@@ -826,7 +953,6 @@ void micro_ros_task(void * arg) {
             rcl_ret_t rc = rclc_executor_spin_some(&executor, RCL_MS_TO_NS(10));
             if (rc != RCL_RET_OK && rc != RCL_RET_TIMEOUT) break;
 
-            // Publish front distance at ~10 Hz
             if (++tof_pub_counter >= 10) {
                 tof_pub_counter = 0;
                 tof_msg.data = (int32_t)latest_front_dist_mm;
