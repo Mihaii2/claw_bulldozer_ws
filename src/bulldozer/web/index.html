@@ -4,125 +4,146 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Bulldozer Cockpit</title>
-    <link rel="stylesheet" href="/static/style.css">
+    <link rel="stylesheet" href="/static/style.css?v=2">
 </head>
 <body>
     <div class="cockpit-wrapper">
         <header>
-            <h1>🚜 Bulldozer Teleop Cockpit</h1>
-            <div id="connection-status">
-                <span class="badge-online">AGENT ACTIVE</span>
+            <h1>🚜 Bulldozer Cockpit</h1>
+            <div class="status-bar">
+                <span class="pill" id="pill-server">Server</span>
+                <span class="pill" id="pill-robot">Robot</span>
+                <span class="pill" id="pill-tof">ToF</span>
+                <span class="pill" id="pill-joints">Joints</span>
+                <span class="pill" id="pill-phone">Phone cam</span>
+                <span class="pill" id="pill-claw">Claw cam</span>
             </div>
         </header>
-
+        <div id="offline-banner" class="offline-banner" hidden>Cockpit server is not responding. Values below are not live. Restart with ./run.sh.</div>
         <main class="cockpit-main">
-            <!-- Dual Camera Grid -->
             <section class="video-grid">
-                <!-- Primary Phone Feed -->
                 <div class="video-card" id="phone-card">
-                    <div class="video-header">
-                        <span>📱 Primary Cam (Redmi Note 13)</span>
-                        <span class="badge-live">LIVE</span>
-                    </div>
+                    <div class="video-header"><span>📱 Phone camera</span><span id="phone-tilt-badge" class="video-badge">tilt --</span></div>
                     <div class="video-wrapper">
-                        <img src="/video_feed" alt="Phone FPV Feed" class="feed-img">
+                        <img src="/video_feed" alt="Phone camera feed" class="feed-img">
+                        <canvas id="phone-overlay" class="feed-overlay"></canvas>
                     </div>
                 </div>
-
-                <!-- Secondary Claw Feed -->
                 <div class="video-card">
-                    <div class="video-header">
-                        <span>🦾 Claw Cam (ESP32-S3)</span>
-                        <span class="badge-live">LIVE</span>
-                    </div>
+                    <div class="video-header"><span>🦾 Claw camera</span></div>
                     <div class="video-wrapper">
-                        <img src="/cam2_feed" alt="ESP32-S3 Claw Feed" class="feed-img">
+                        <img src="/cam2_feed" alt="Claw camera feed" class="feed-img">
                     </div>
                 </div>
             </section>
-
-            <!-- Sidebar Panel -->
             <aside class="sidebar">
-                <div class="card pickup-card">
-                    <h3>AI pickup</h3>
-                    <label>Execution <select id="pickup-mode"><option value="supervised">Approve each move</option><option value="automatic">Automatic · let it run</option></select></label>
-                    <label>Goal <textarea id="pickup-goal" maxlength="2000" placeholder="Pick up the blue water bottle"></textarea></label>
-                    <label>Connection <select id="pickup-backend"><option value="codex">Codex · ChatGPT login</option><option value="api">OpenAI API · separate billing</option></select></label>
-                    <label>Planner <select id="pickup-model"><option value="gpt-6-luna">GPT-6 Luna</option><option value="gpt-6.1-terra">GPT-6.1 Terra</option><option value="gpt-6.1-sol">GPT-6.1 Sol</option></select></label>
-                    <small>Fixed claw camera · joint positions unknown · manual controls always override · Space pauses automatic runs · automatic runs stop after 20 actions</small>
-                    <button id="pickup-start">Start planning</button><button id="pickup-pause">Pause</button><button id="pickup-stop" class="stop-button">STOP</button>
-                    <output id="pickup-status">Idle</output>
-                    <img id="pickup-observation" alt="Snapshot used for this proposal" hidden>
-                    <div id="pickup-proposal"></div>
-                    <button id="pickup-approve" disabled>Approve once (Space)</button>
-                    <label>Your correction or answer <textarea id="pickup-feedback" maxlength="2000" placeholder="The target is the bottle in the center. Take a short forward step."></textarea></label>
-                    <button id="pickup-feedback-send">Send feedback &amp; replan</button>
-                    <small>Typing alone does not send anything. Click Send feedback & replan to send your text and a fresh camera image. Your correction stays in later decisions. In approval mode, review and approve the new action separately.</small>
-                    <button id="pickup-replan">Try another action (no feedback)</button>
-                    <output id="pickup-feedback-status"></output>
-                    <details><summary>Recent actions</summary><div id="pickup-history"></div></details>
-                </div>
                 <div class="card">
-                    <h3>Object detection</h3>
-                    <label>Detection mode <select id="detection-mode"><option value="general">General objects</option><option value="text">Text prompts (YOLOE)</option></select></label>
-                    <label id="prompt-label" hidden>Objects to find <input id="prompts" placeholder="blue water bottle, cup"><small>Separate targets with commas. Color and detail matching can be imperfect.</small></label>
-                    <label id="model-label">Model <select id="model"><option>yolo26n.pt</option><option>yolo11n.pt</option></select></label>
-                    <label>Camera <select id="camera"><option value="claw">Claw</option><option value="phone">Phone</option></select></label>
-                    <label>Device <select id="device"><option value="cuda:0">GPU</option><option value="cpu">CPU</option></select></label>
-                    <label>Confidence <input id="confidence" type="number" min="0" max="1" step="0.05" value="0.25"></label>
-                    <button id="start-detection">Apply / Start</button><button id="stop-detection">Stop</button>
-                    <p>First use downloads the selected weights. Scores are model confidence, not accuracy.</p>
-                    <output id="vision-status">Off</output><details><summary>Saved benchmarks</summary><button id="refresh-benchmarks">Refresh results</button><div id="benchmark-results"></div></details>
-                </div>
-                <div class="card status-card">
-                    <h3>Telemetry</h3>
-                    <div class="telemetry-row">
-                        <span>Status</span>
-                        <span id="status-text" class="badge-online">ONLINE</span>
+                    <h3>Robot</h3>
+                    <div class="telemetry-row"><span>Front ToF</span><span><b id="tof-dist">--</b> <span id="tof-blocked" class="blocked" hidden>BLOCKED</span></span></div>
+                    <div class="telemetry-row"><span>Phone tilt</span><b id="tilt-value">--</b></div>
+                    <div class="row-controls">
+                        <button type="button" class="tilt-step" data-step="-2">−2°</button>
+                        <button type="button" class="tilt-step" data-step="2">+2°</button>
+                        <input id="tilt-input" type="number" min="0" max="180" step="1" placeholder="deg">
+                        <button type="button" id="tilt-go">Go</button>
+                        <button type="button" id="tilt-default" title="Runs the phone_tilt skill with phone.tilt_deg from approach.json">Default --</button>
                     </div>
-                    <div class="telemetry-row">
-                        <span>Last Cmd</span>
-                        <b id="last-cmd" style="color: #f59e0b;">STOP</b>
-                    </div>
-                    <div class="telemetry-row">
-                        <span>Front ToF</span>
-                        <span>
-                            <b id="tof-dist">-- mm</b>
-                            <span id="tof-blocked" style="color:#ef4444; font-weight:bold; margin-left:6px;" hidden>BLOCKED</span>
-                        </span>
-                    </div>
+                    <div class="telemetry-row"><span>Arm · cup · claw</span><b id="joints-value">--</b></div>
+                    <div class="telemetry-row"><span>Last drive</span><b id="last-drive">--</b></div>
+                    <small>Servo values are commanded positions (no encoders). Teleop H/Y tilts the phone in 8° steps.</small>
                     <hr>
-                    <label style="display:block; margin-top:6px;">
-                        Forward hard-stop (mm, 0 = off)
-                        <div style="display:flex; gap:6px; margin-top:4px;">
-                            <input id="tof-limit-input" type="number" min="0" max="2000" step="10" value="0" style="width:80px;">
-                            <button id="tof-limit-apply" type="button">Set</button>
-                            <button id="tof-limit-off" type="button">Off</button>
-                        </div>
-                    </label>
-                    <div style="display:flex; gap:4px; margin-top:6px;">
+                    <div class="telemetry-row"><span>Forward hard-stop</span><small id="tof-limit-status">--</small></div>
+                    <div class="row-controls">
+                        <input id="tof-limit-input" type="number" min="0" max="2000" step="10" value="0">
+                        <button id="tof-limit-apply" type="button">Set</button>
+                        <button id="tof-limit-off" type="button">Off</button>
                         <button class="tof-preset" data-mm="50" type="button">50</button>
                         <button class="tof-preset" data-mm="80" type="button">80</button>
                         <button class="tof-preset" data-mm="120" type="button">120</button>
                     </div>
-                    <small id="tof-limit-status">Limit: OFF</small>
                 </div>
 
-                <div class="card guide-card">
-                    <h3>Controls</h3>
-                    <ul class="control-list">
-                        <li><span>Drive / Rev</span> <span><kbd>W</kbd> <kbd>S</kbd></span></li>
-                        <li><span>Steer L / R</span> <span><kbd>A</kbd> <kbd>D</kbd></span></li>
-                        <li><span>Gear 65% / 100%</span> <span><kbd>1</kbd> <kbd>2</kbd></span></li>
-                        <hr>
-                        <li><span>Arm Up / Down</span> <span><kbd>I</kbd> <kbd>K</kbd></span></li>
-                        <li><span>Wrist Up / Down</span> <span><kbd>U</kbd> <kbd>J</kbd></span></li>
-                        <li><span>Claw Close / Open</span> <span><kbd>O</kbd> <kbd>L</kbd></span></li>
-                        <li><span>Phone Tilt</span> <span><kbd>H</kbd> <kbd>Y</kbd></span></li>
-                    </ul>
+                <div class="card skill-card">
+                    <h3>Skills</h3>
+                    <label>Mode <select id="approach-mode"><option value="approve">Approve each step</option><option value="auto">Auto</option></select></label>
+                    <div class="skill-row">
+                        <label>Approach target <input id="approach-target" maxlength="100" placeholder="blue bottle"></label>
+                        <button id="approach-start" type="button">Start approach</button>
+                    </div>
+                    <div class="skill-row">
+                        <button id="pickup-skill-start" type="button">Start pickup</button>
+                        <small id="pickup-skill-info">Replays the taught motion in config/pickup.json. Run after approach.</small>
+                    </div>
+                    <div class="skill-row">
+                        <label>Replay recording <select id="replay-name"><option value="">(no recordings)</option></select></label>
+                        <button id="replay-start" type="button">Start replay</button>
+                    </div>
+                    <button id="approach-pause" type="button">Pause</button><button id="approach-stop" type="button" class="stop-button">STOP</button>
+                    <div id="approach-step" class="step-box" hidden>
+                        <div id="approach-step-text"></div>
+                        <button id="approach-approve" type="button">Approve step (Space)</button>
+                    </div>
+                    <output id="approach-status">Idle</output>
+                    <output id="approach-config-error" class="config-error" hidden></output>
+                    <small>Approach settings: src/bulldozer/config/approach.json (re-read at every start). Space approves the shown step, or pauses while moving. Esc, STOP or any manual input stops it.</small>
                 </div>
+
+                <div class="card teach-card">
+                    <h3>Teach (record)</h3>
+                    <label>Name <input id="record-name" maxlength="40" placeholder="pickup_bottle"></label>
+                    <button id="record-start" type="button">● Record</button><button id="record-stop" type="button">Stop &amp; save</button><button id="record-cancel" type="button">Discard</button>
+                    <output id="record-status">Not recording</output>
+                    <small>Do the motion with the keyboard (arm, cup, claw, phone, driving), then Stop &amp; save. It becomes a replay at the same speed. Pauses split it into steps.</small>
+                    <details><summary>Saved recordings</summary><div id="record-list"></div></details>
+                </div>
+
+                <details class="card">
+                    <summary><h3>Object detection</h3></summary>
+                    <label>Detection mode <select id="detection-mode"><option value="general">General objects</option><option value="text">Text prompts (YOLOE)</option></select></label>
+                    <label id="prompt-label" hidden>Objects to find <input id="prompts" placeholder="blue water bottle, cup"><small>Separate targets with commas.</small></label>
+                    <label id="model-label">Model <select id="model"><option>yolo26n.pt</option><option>yolo11n.pt</option></select></label>
+                    <label>Camera <select id="camera"><option value="claw">Claw</option><option value="phone">Phone</option></select></label>
+                    <label>Device <select id="device"><option value="cuda:0">GPU</option><option value="cpu">CPU</option></select></label>
+                    <label>Confidence <input id="confidence" type="number" min="0" max="1" step="0.05" value="0.25"></label>
+                    <button id="start-detection" type="button">Apply / Start</button><button id="stop-detection" type="button">Stop</button>
+                    <output id="vision-status">Off</output>
+                    <details><summary>Saved benchmarks</summary><button id="refresh-benchmarks" type="button">Refresh results</button><div id="benchmark-results"></div></details>
+                </details>
+
+                <details class="card pickup-card">
+                    <summary><h3>LLM pickup (experimental)</h3></summary>
+                    <label>Execution <select id="pickup-mode"><option value="supervised">Approve each move</option><option value="automatic">Automatic · let it run</option></select></label>
+                    <label>Goal <textarea id="pickup-goal" maxlength="2000" placeholder="Pick up the blue water bottle"></textarea></label>
+                    <label>Connection <select id="pickup-backend"><option value="codex">Codex · ChatGPT login</option><option value="api">OpenAI API · separate billing</option></select></label>
+                    <label>Planner <select id="pickup-model"><option value="gpt-6-luna">GPT-6 Luna</option><option value="gpt-6.1-terra">GPT-6.1 Terra</option><option value="gpt-6.1-sol">GPT-6.1 Sol</option></select></label>
+                    <small>Fixed claw camera · manual controls always override · Space pauses automatic runs · stops after 20 actions</small>
+                    <button id="pickup-start" type="button">Start planning</button><button id="pickup-pause" type="button">Pause</button><button id="pickup-stop" type="button" class="stop-button">STOP</button>
+                    <output id="pickup-status">Idle</output>
+                    <img id="pickup-observation" alt="Snapshot used for this proposal" hidden>
+                    <div id="pickup-proposal"></div>
+                    <button id="pickup-approve" type="button" disabled>Approve once (Space)</button>
+                    <label>Your correction or answer <textarea id="pickup-feedback" maxlength="2000" placeholder="The target is the bottle in the center."></textarea></label>
+                    <button id="pickup-feedback-send" type="button">Send feedback &amp; replan</button>
+                    <button id="pickup-replan" type="button">Try another action (no feedback)</button>
+                    <output id="pickup-feedback-status"></output>
+                    <details><summary>Recent actions</summary><div id="pickup-history"></div></details>
+                </details>
+
+                <details class="card guide-card">
+                    <summary><h3>Keyboard</h3></summary>
+                    <ul class="control-list">
+                        <li><span>Drive / Reverse</span> <span><kbd>W</kbd> <kbd>S</kbd></span></li>
+                        <li><span>Spin left / right</span> <span><kbd>A</kbd> <kbd>D</kbd></span></li>
+                        <li><span>Gear 61% / 100% / creep</span> <span><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd></span></li>
+                        <li><span>Arm up / down</span> <span><kbd>I</kbd> <kbd>K</kbd></span></li>
+                        <li><span>Cup up / down</span> <span><kbd>U</kbd> <kbd>J</kbd></span></li>
+                        <li><span>Claw close / open</span> <span><kbd>O</kbd> <kbd>L</kbd></span></li>
+                        <li><span>Phone tilt</span> <span><kbd>H</kbd> <kbd>Y</kbd></span></li>
+                        <li><span>Stop skill</span> <span><kbd>Esc</kbd> <kbd>Space</kbd></span></li>
+                    </ul>
+                </details>
             </aside>
         </main>
     </div>
-<script src="/static/manual-focus.js?v=feedback2"></script><script src="/static/vision.js"></script><script src="/static/pickup.js?v=feedback2"></script><script src="/static/tof.js"></script></body>
+<script src="/static/manual-focus.js?v=2"></script><script src="/static/vision.js?v=2"></script><script src="/static/pickup.js?v=2"></script><script src="/static/telemetry.js?v=2"></script><script src="/static/skills.js?v=3"></script><script src="/static/teach.js?v=1"></script></body>
 </html>

@@ -132,6 +132,34 @@ class Runtime:
             else:
                 self.stop.wait(.02)
 
+    def current(self):
+        """(detector config or None, camera) currently requested."""
+        with self.lock:
+            return self.request[1], self.request[2]
+
+    def frame_age(self, camera):
+        """Seconds since the latest raw frame from this camera, or None if none yet."""
+        with self.lock:
+            frame = self.frames.get(camera)
+        return None if frame is None else round(time.monotonic() - frame[1], 2)
+
+    def state(self):
+        with self.lock:
+            return dict(self.status)
+
+    def latest(self, camera):
+        """Latest detected frame as normalized boxes, or None. Cheap: no image encoding."""
+        from ..skills.base import Box, Frame
+        with self.lock:
+            matched = self.observations.get(camera)
+        if not matched:
+            return None
+        frame, detections = matched
+        height, width = frame[2].shape[:2]
+        boxes = tuple(Box(d.bbox_xyxy[0]/width, d.bbox_xyxy[1]/height, d.bbox_xyxy[2]/width,
+                          d.bbox_xyxy[3]/height, d.label, d.score) for d in detections)
+        return Frame(frame[0], frame[1], boxes)
+
     def snapshot(self, camera='claw'):
         """Return a JPEG and same-frame detections; never attach old boxes to new pixels."""
         with self.lock:

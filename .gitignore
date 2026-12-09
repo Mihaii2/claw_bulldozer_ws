@@ -32,3 +32,5 @@ mobileclip*.ts
 
 # Pickup experiment snapshots and decision traces
 pickup_results/
+# Skill run traces
+skill_results/

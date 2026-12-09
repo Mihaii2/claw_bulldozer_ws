@@ -96,7 +96,7 @@ static volatile bool          forward_blocked       = false;
 #define MOTOR_MAX_DUTY      255
 
 // 3-Gear & Pulsed Creep Tuning
-#define DUTY_GEAR1_PCT      166           // Gear 1 (~65%)
+#define DUTY_GEAR1_PCT      155           // Gear 1 (~61%)
 #define DUTY_GEAR2_PCT      255           // Gear 2 (100%)
 #define CREEP_DUTY_THRESH   120           // Incoming duty <= 120 activates Gear 3 creep
 
@@ -146,13 +146,14 @@ typedef struct {
     float max_step;
 } servo_channel_state_t;
 
-static servo_channel_state_t servo_cam   = { .target = 0.0f,   .current = 0.0f,   .max_step = 32.0f };
+#define PHONE_TILT_DEFAULT_DEG 30.0f   // boot angle; keep in sync with config/approach.json phone.tilt_deg
+static servo_channel_state_t servo_cam   = { .target = PHONE_TILT_DEFAULT_DEG, .current = PHONE_TILT_DEFAULT_DEG, .max_step = 32.0f };
 static servo_channel_state_t servo_arm_l = { .target = 99.6f,  .current = 99.6f,  .max_step = 7.5f };
 static servo_channel_state_t servo_arm_r = { .target = 69.2f,  .current = 69.2f,  .max_step = 7.5f };
 static servo_channel_state_t servo_cup   = { .target = 90.0f,  .current = 90.0f,  .max_step = 10.0f };
 static servo_channel_state_t servo_claw  = { .target = 90.0f,  .current = 90.0f,  .max_step = 10.0f };
 
-static float intent_cam          = 0.0f;
+static float intent_cam          = PHONE_TILT_DEFAULT_DEG;
 static float intent_cup          = 90.0f;
 static float intent_claw         = 90.0f;
 static float current_arm_percent = 40.0f;
@@ -279,7 +280,7 @@ static void handle_drive_action(char *action_str) {
         } else if (gear == 1) {
             creep_gear_locked = false;
             current_drive_duty = DUTY_GEAR1_PCT;
-            ESP_LOGI(TAG, "Gear 1 (65%%) enabled");
+            ESP_LOGI(TAG, "Gear 1 (61%%) enabled");
         } else if (gear == 2) {
             creep_gear_locked = false;
             current_drive_duty = DUTY_GEAR2_PCT;
@@ -599,7 +600,7 @@ static void init_actuators(void) {
     float start_arm_r = arm_cal.arm_r_down + 0.40f * (arm_cal.arm_r_up - arm_cal.arm_r_down);
 
     ledc_channel_config_t servos[] = {
-        { .gpio_num = CAM_SERVO_PIN,   .channel = CH_SERVO_CAM,   .duty = angle_to_ticks(0.0f) },
+        { .gpio_num = CAM_SERVO_PIN,   .channel = CH_SERVO_CAM,   .duty = angle_to_ticks(PHONE_TILT_DEFAULT_DEG) },
         { .gpio_num = ARM_L_SERVO_PIN, .channel = CH_SERVO_ARM_L, .duty = angle_to_ticks(start_arm_l) },
         { .gpio_num = ARM_R_SERVO_PIN, .channel = CH_SERVO_ARM_R, .duty = angle_to_ticks(start_arm_r) },
         { .gpio_num = CUP_SERVO_PIN,   .channel = CH_SERVO_CUP,   .duty = angle_to_ticks(90.0f) },
@@ -638,7 +639,7 @@ static void init_actuators(void) {
     gpio_config(&io_conf);
     gpio_set_level(MOTOR_R_IN4, 0);
 
-    apply_raw_servo(CH_SERVO_CAM, 0.0f);
+    apply_raw_servo(CH_SERVO_CAM, PHONE_TILT_DEFAULT_DEG);
     apply_raw_servo(CH_SERVO_ARM_L, start_arm_l);
     apply_raw_servo(CH_SERVO_ARM_R, start_arm_r);
     apply_raw_servo(CH_SERVO_CUP, 90.0f);
@@ -766,10 +767,40 @@ void drive_callback(const void * msgin) {
 // ----------------------------------------------------
 // ARM / MANIPULATOR CALLBACK: /bulldozer/arm_cmd
 // ----------------------------------------------------
+// Parses "<PREFIX><number>" (e.g. "ARM:40.5"). Returns true and the value if well formed.
+static bool parse_abs_arg(const char *cmd, const char *prefix, float *value) {
+    size_t n = strlen(prefix);
+    if (strncmp(cmd, prefix, n) != 0) return false;
+    char *end = NULL;
+    float v = strtof(cmd + n, &end);
+    if (end == cmd + n || *end != '\0' || !isfinite(v)) return false;
+    *value = v;
+    return true;
+}
+
 void arm_callback(const void * msgin) {
     const std_msgs__msg__String * msg = (const std_msgs__msg__String *)msgin;
     if (!msg || !msg->data.data) return;
     const char *cmd = msg->data.data;
+    float abs_value;
+
+    // Absolute targets (used by recorded-motion replay). Firmware collision limits still apply.
+    if (parse_abs_arg(cmd, "ARM:", &abs_value)) {
+        check_and_apply_arm_percent(abs_value);  // clamps to 0..100 and the phone-clearance rules
+        return;
+    }
+    if (parse_abs_arg(cmd, "CUP:", &abs_value)) {
+        taskENTER_CRITICAL(&angle_mux);
+        intent_cup = fminf(180.0f, fmaxf(0.0f, abs_value));
+        taskEXIT_CRITICAL(&angle_mux);
+        return;
+    }
+    if (parse_abs_arg(cmd, "CLAW:", &abs_value)) {
+        taskENTER_CRITICAL(&angle_mux);
+        intent_claw = fminf(180.0f, fmaxf(0.0f, abs_value));
+        taskEXIT_CRITICAL(&angle_mux);
+        return;
+    }
 
     if (strcmp(cmd, "ARM_UP") == 0) {
         check_and_apply_arm_percent(current_arm_percent + 2.25f);
@@ -791,6 +822,12 @@ void arm_callback(const void * msgin) {
         taskENTER_CRITICAL(&angle_mux);
         intent_claw = fmaxf(0.0f, intent_claw - 3.5f);
         taskEXIT_CRITICAL(&angle_mux);
+    } else if (strncmp(cmd, "CAM:", 4) == 0) {
+        char *end = NULL;
+        float deg = strtof(cmd + 4, &end);
+        if (end != cmd + 4 && isfinite(deg)) {
+            check_and_apply_cam_intent(deg);
+        }
     } else if (strcmp(cmd, "CAM_UP") == 0) {
         check_and_apply_cam_intent(intent_cam + 8.0f);
     } else if (strcmp(cmd, "CAM_DOWN") == 0) {
@@ -883,13 +920,16 @@ void micro_ros_task(void * arg) {
     rcl_subscription_t cmd_drive_sub;
     rcl_subscription_t cmd_arm_sub;
     rcl_publisher_t tof_pub;
+    rcl_publisher_t joint_pub;
     rclc_executor_t executor;
 
     std_msgs__msg__String drive_msg;
     std_msgs__msg__String arm_msg;
     std_msgs__msg__Int32 tof_msg;
+    std_msgs__msg__String joint_msg;
     char drive_buffer[32];
     char arm_buffer[32];
+    char joint_buffer[96];
 
     drive_msg.data.data = drive_buffer;
     drive_msg.data.capacity = sizeof(drive_buffer);
@@ -898,6 +938,10 @@ void micro_ros_task(void * arg) {
     arm_msg.data.data = arm_buffer;
     arm_msg.data.capacity = sizeof(arm_buffer);
     arm_msg.data.size = 0;
+
+    joint_msg.data.data = joint_buffer;
+    joint_msg.data.capacity = sizeof(joint_buffer);
+    joint_msg.data.size = 0;
 
     while (1) {
         xEventGroupWaitBits(wifi_event_group, WIFI_CONNECTED_BIT, pdFALSE, pdTRUE, portMAX_DELAY);
@@ -941,14 +985,21 @@ void micro_ros_task(void * arg) {
             ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Int32),
             "/bulldozer/front_dist_mm"));
 
+        // Commanded (slewed) servo positions, "cam=..,cam_target=..,arm=..,cup=..,claw=.."
+        ESP_ERROR_CHECK(rclc_publisher_init_default(
+            &joint_pub, &node,
+            ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, String),
+            "/bulldozer/joint_state"));
+
         ESP_ERROR_CHECK(rclc_executor_init(&executor, &support.context, 2, &allocator));
         ESP_ERROR_CHECK(rclc_executor_add_subscription(&executor, &cmd_drive_sub, &drive_msg, &drive_callback, ON_NEW_DATA));
         ESP_ERROR_CHECK(rclc_executor_add_subscription(&executor, &cmd_arm_sub, &arm_msg, &arm_callback, ON_NEW_DATA));
 
-        ESP_LOGI(TAG, "micro-ROS Ready: drive_cmd, arm_cmd, front_dist_mm active");
+        ESP_LOGI(TAG, "micro-ROS Ready: drive_cmd, arm_cmd, front_dist_mm, joint_state active");
 
         uint32_t ping_counter = 0;
         uint32_t tof_pub_counter = 0;
+        uint32_t joint_pub_counter = 5;  // offset so the two publishers interleave
         while (1) {
             rcl_ret_t rc = rclc_executor_spin_some(&executor, RCL_MS_TO_NS(10));
             if (rc != RCL_RET_OK && rc != RCL_RET_TIMEOUT) break;
@@ -957,6 +1008,21 @@ void micro_ros_task(void * arg) {
                 tof_pub_counter = 0;
                 tof_msg.data = (int32_t)latest_front_dist_mm;
                 (void)rcl_publish(&tof_pub, &tof_msg, NULL);
+            }
+
+            if (++joint_pub_counter >= 10) {
+                joint_pub_counter = 0;
+                taskENTER_CRITICAL(&angle_mux);
+                float cam = servo_cam.current, cam_target = servo_cam.target;
+                float arm = current_arm_percent, cup = servo_cup.current, claw = servo_claw.current;
+                taskEXIT_CRITICAL(&angle_mux);
+                int n = snprintf(joint_buffer, sizeof(joint_buffer),
+                                 "cam=%.1f,cam_target=%.1f,arm=%.1f,cup=%.1f,claw=%.1f",
+                                 cam, cam_target, arm, cup, claw);
+                if (n > 0 && n < (int)sizeof(joint_buffer)) {
+                    joint_msg.data.size = (size_t)n;
+                    (void)rcl_publish(&joint_pub, &joint_msg, NULL);
+                }
             }
 
             if (++ping_counter >= 200) {
@@ -973,6 +1039,7 @@ void micro_ros_task(void * arg) {
         drive_stop();
         (void)rclc_executor_fini(&executor);
         (void)rcl_publisher_fini(&tof_pub, &node);
+        (void)rcl_publisher_fini(&joint_pub, &node);
         (void)rcl_subscription_fini(&cmd_drive_sub, &node);
         (void)rcl_subscription_fini(&cmd_arm_sub, &node);
         (void)rcl_node_fini(&node);

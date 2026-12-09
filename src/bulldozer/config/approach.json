@@ -1,0 +1,72 @@
+{
+  "image": {
+    "center_x": 0.5,
+    "slow_down_line": 0.65,
+    "arrived_line": 0.9
+  },
+  "align": {
+    "start_correcting": 0.08,
+    "aligned": 0.04,
+    "big_error": 0.2,
+    "invert_turn": false,
+    "creep_error_per_pulse": 0.03,
+    "max_creep_pulses": 3,
+    "burst_ms": 120,
+    "settle_s": 0.3,
+    "settle_frames": 2,
+    "max_attempts": 15
+  },
+  "steer": {
+    "enabled": true,
+    "deadband": 0.03,
+    "full_error": 0.2,
+    "max_fraction": 1.0,
+    "period_s": 0.4,
+    "creep_slots": 3,
+    "duty": 166,
+    "lookahead_s": 0.0,
+    "stop_to_align": 0.4,
+    "stop_to_align_near": 0.15
+  },
+  "drive": {
+    "approach_duty": 155,
+    "spin_duty": 166,
+    "creep_duty": 100,
+    "creep_period_ms": 200
+  },
+  "tof": {
+    "limit_mm": 100,
+    "floor_mm": 220,
+    "floor_margin_mm": 40,
+    "lock_frames": 3,
+    "jump_mm": 80
+  },
+  "vision": {
+    "camera": "phone",
+    "model": "yoloe-26n-seg.pt",
+    "device": "cuda:0",
+    "confidence": 0.25
+  },
+  "phone": {
+    "tilt_deg": 30,
+    "tolerance_deg": 2.0,
+    "timeout_s": 3.0
+  },
+  "tracking": {
+    "gate": 0.25,
+    "smoothing": 0.6,
+    "acquire_hits": 3,
+    "acquire_window": 5
+  },
+  "safety": {
+    "miss_tolerance_s": 0.25,
+    "lost_grace_s": 0.5,
+    "sensor_fail_s": 1.0,
+    "max_frame_age_s": 0.5,
+    "max_tof_age_s": 0.3,
+    "stall_s": 2.0,
+    "acquire_timeout_s": 10.0,
+    "timeout_s": 60.0,
+    "arrive_settle_s": 0.5
+  }
+}

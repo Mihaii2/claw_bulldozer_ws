@@ -16,7 +16,7 @@ BANNER = """
     Combinations (W+A, W+D, S+A, S+D) Supported.
 
  Gears:
-    [1] Gear 1 (65% PWM)
+    [1] Gear 1 (61% PWM)
     [2] Gear 2 (100% PWM - DEFAULT)
     [3] Gear 3 (CREEP - Pulsed Micro-Steps)
 
@@ -104,8 +104,8 @@ class BulldozerTeleop(Node):
                 key_str = '3'
 
         if key_str == '1':
-            self.current_duty = 166
-            self.current_gear_label = "1 (65%)"
+            self.current_duty = 155
+            self.current_gear_label = "1 (61%)"
             sys.stdout.write(f"\r>>> GEAR SELECTED: {self.current_gear_label} (DUTY={self.current_duty})\n")
             sys.stdout.flush()
             return

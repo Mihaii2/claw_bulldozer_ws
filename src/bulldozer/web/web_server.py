@@ -19,8 +19,20 @@ from bulldozer.vision.detector import Config
 from fastapi import HTTPException
 from bulldozer.pickup.controller import Controller
 from bulldozer.pickup.planner import PlannerRouter, configured, codex_configured
+from bulldozer.skills.registry import Registry
+from bulldozer.skills.runner import SkillRunner
+from bulldozer.skills.approach import ApproachSkill
+from bulldozer.skills.phone_tilt import PhoneTiltSkill
+from bulldozer.skills.recording import Recorder
+from bulldozer.skills.replay import ReplaySkill
+from bulldozer.skills.pickup import PickupSkill, configured_recording
+from bulldozer.skills.approach.config import load as load_approach_config
 pickup = None
+skills = None
+recorder = Recorder(Path(__file__).resolve().parents[1] / 'recordings')
 codex_ready = False
+PICKUP_BUSY = ('planning', 'awaiting_approval', 'executing')
+CONFIG_DIR = Path(__file__).resolve().parents[1] / 'config'
 
 
 vision = Runtime({
@@ -36,7 +48,7 @@ def spin_bridge(executor):
 
 @asynccontextmanager
 async def lifespan(app):
-    global bridge, pickup, codex_ready
+    global bridge, pickup, skills, codex_ready
     rclpy.init()
     bridge = TeleopBridge()
     executor = SingleThreadedExecutor()
@@ -44,14 +56,23 @@ async def lifespan(app):
     ros_thread = threading.Thread(target=spin_bridge, args=(executor,), daemon=True)
     ros_thread.start()
     pickup = Controller(vision, bridge, PlannerRouter(), Path(__file__).resolve().parents[3]/"pickup_results")
+    registry = Registry()
+    registry.register('approach', lambda: ApproachSkill(CONFIG_DIR / 'approach.json'))
+    registry.register('phone_tilt', PhoneTiltSkill)
+    registry.register('replay', lambda: ReplaySkill(recorder.directory))
+    registry.register('pickup', lambda: PickupSkill(recorder.directory, CONFIG_DIR / 'pickup.json'))
+    skills = SkillRunner(bridge, vision, registry, Path(__file__).resolve().parents[3] / 'skill_results',
+                         heartbeat_s=1.5,
+                         blocker=lambda: 'Pause or stop AI pickup first' if pickup.status()['state'] in PICKUP_BUSY else None)
     codex_ready = codex_configured()
     vision.start()
     try:
         yield
     finally:
+        skills.close()
         pickup.close()
         vision.close()
-        executor.shutdown()
+        executor.shutdown(timeout_sec=2)
         ros_thread.join(timeout=3)
         bridge.destroy_node()
         rclpy.try_shutdown()
@@ -103,14 +124,46 @@ class TeleopBridge(Node):
         self.tof_lock = threading.Lock()
         self.tof_dist_mm = None
         self.tof_updated_at = 0.0
+        self.tof_stamp = None  # time.monotonic() of the latest reading
         self.tof_limit_mm = 0
         self.tof_sub = self.create_subscription(
             Int32, '/bulldozer/front_dist_mm', self._tof_callback, 10)
+
+        self.joint_values = None
+        self.joint_stamp = None
+        self.joint_sub = self.create_subscription(
+            String, '/bulldozer/joint_state', self._joint_callback, 10)
+        self.last_drive = 'STOP'
+
+    def _joint_callback(self, msg):
+        values = {}
+        for part in msg.data.split(','):
+            key, _, value = part.partition('=')
+            try:
+                values[key.strip()] = float(value)
+            except ValueError:
+                continue
+        with self.tof_lock:
+            self.joint_values, self.joint_stamp = values, time.monotonic()
+        recorder.on_joints(values)
+
+    def joint_sample(self):
+        """(values, monotonic stamp) of the latest commanded servo positions, or None."""
+        with self.tof_lock:
+            return None if self.joint_stamp is None else (dict(self.joint_values), self.joint_stamp)
 
     def _tof_callback(self, msg):
         with self.tof_lock:
             self.tof_dist_mm = int(msg.data)
             self.tof_updated_at = time.time()
+            self.tof_stamp = time.monotonic()
+
+    def tof_sample(self):
+        """(raw mm, monotonic stamp) of the latest reading, or None. Raw: -1 not ready, 4000 no return."""
+        with self.tof_lock:
+            if self.tof_stamp is None:
+                return None
+            return self.tof_dist_mm, self.tof_stamp
 
     def set_tof_limit(self, limit_mm: int):
         limit_mm = max(0, min(2000, int(limit_mm)))
@@ -139,11 +192,14 @@ class TeleopBridge(Node):
         return callback
 
     def manual_command(self, kind, command):
+        if skills and skills.active():
+            skills.stop('manual_override')
         if pickup and pickup.status()['state'] not in ('idle', 'stopped', 'manual_override'):
             with pickup.lock:
                 pickup.log('manual_input', channel=kind, command=command)
                 pickup.stop('manual_override')
         if kind == 'drive':
+            recorder.on_drive(command)
             self.send_drive(command)
         else:
             self.send_arm(command)
@@ -155,6 +211,8 @@ class TeleopBridge(Node):
                    for topic in ('/bulldozer/drive_cmd','/bulldozer/arm_cmd'))
 
     def send_drive(self, cmd: str):
+        if not cmd.startswith(('LIMIT:', 'GEAR:')):
+            self.last_drive = cmd
         msg = String()
         msg.data = cmd
         self.drive_pub.publish(msg)
@@ -169,6 +227,75 @@ def keyboard_text_focus(body: dict):
     bridge.focus_pub.publish(Bool(data=bool(body.get('focused', False))))
     return {'ok': True}
 
+@app.get('/api/health')
+def health():
+    """Everything the cockpit status bar and telemetry need, in one poll."""
+    sample = bridge.joint_sample()
+    joints_age = None if sample is None else round(time.monotonic() - sample[1], 2)
+    return {
+        'robot_connected': bridge.connected(),
+        'tof': bridge.tof_status(),
+        'joints': None if sample is None else sample[0],
+        'joints_age_s': joints_age,
+        'cameras': {name: vision.frame_age(name) for name in vision.cameras},
+        'last_drive': bridge.last_drive,
+        'skill': skills.status()['state'] if skills else 'idle',
+        **approach_settings(),
+        **pickup_settings(),
+    }
+
+def pickup_settings():
+    try:
+        name = configured_recording(CONFIG_DIR / 'pickup.json')
+    except ValueError as exc:
+        return {'pickup_recording': None, 'pickup_error': str(exc)}
+    exists = (recorder.directory / f'{name}.json').is_file()
+    return {'pickup_recording': name, 'pickup_error': None if exists else f'Recording "{name}" not found'}
+
+def approach_settings():
+    """Live values from approach.json for the UI (re-read every poll, so edits show immediately)."""
+    try:
+        c = load_approach_config(CONFIG_DIR / 'approach.json')
+    except ValueError as exc:
+        return {'phone_default_deg': None, 'approach_overlay': None, 'approach_config_error': str(exc)}
+    return {'phone_default_deg': c.phone.tilt_deg, 'approach_config_error': None,
+            'approach_overlay': c.overlay()}
+
+@app.get('/api/recordings')
+def recordings_list():
+    return {'recordings': recorder.list(), **recorder.status()}
+
+@app.post('/api/recordings/start')
+def recordings_start(body: dict):
+    sample = bridge.joint_sample()
+    fresh = sample is not None and time.monotonic() - sample[1] < 1.5
+    tof = bridge.tof_status()
+    try:
+        recorder.start(body.get('name'), sample[0] if fresh else None, tof['distance_mm'], tof['limit_mm'])
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return recorder.status()
+
+@app.post('/api/recordings/stop')
+def recordings_stop():
+    try:
+        return {'saved': recorder.stop(), **recorder.status()}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+@app.post('/api/recordings/cancel')
+def recordings_cancel():
+    recorder.cancel()
+    return recorder.status()
+
+@app.delete('/api/recordings/{name}')
+def recordings_delete(name: str):
+    try:
+        recorder.delete(name)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return {'recordings': recorder.list()}
+
 @app.get('/api/tof')
 def tof_status():
     return bridge.tof_status()
@@ -179,6 +306,9 @@ def tof_set_limit(body: dict):
         limit_mm = int(body.get('limit_mm', 0))
     except (ValueError, TypeError):
         raise HTTPException(400, 'limit_mm must be an integer (0 to 2000)')
+    if skills and skills.active():
+        # Operator input: cancel first (restores the old limit), then apply the new one.
+        skills.stop('manual_override')
     bridge.set_tof_limit(limit_mm)
     return bridge.tof_status()
 
@@ -196,6 +326,8 @@ def pickup_observation(proposal_id: str):
 @app.post('/api/pickup/{operation}')
 def pickup_operation(operation: str, body: dict):
     try:
+        if operation in ('start', 'approve', 'replan', 'feedback') and skills and skills.active():
+            raise ValueError('A skill is running; stop it before using AI pickup')
         if operation == 'start':
             pickup.start(body.get('goal', ''), body.get('model', 'gpt-6-luna'), body.get('backend', 'codex'), body.get('mode', 'supervised'))
         elif operation == 'approve':
@@ -212,6 +344,52 @@ def pickup_operation(operation: str, body: dict):
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     return pickup_status()
+
+@app.get('/api/skills')
+def skills_list():
+    return {'skills': skills.registry.describe(), **skills.status()}
+
+@app.get('/api/skills/status')
+def skills_status():
+    return skills.status()
+
+@app.post('/api/skills/heartbeat')
+def skills_heartbeat():
+    skills.heartbeat()
+    return {'ok': True}
+
+@app.post('/api/skills/stop')
+def skills_stop():
+    skills.stop('stopped')
+    return skills.status()
+
+@app.post('/api/skills/pause')
+def skills_pause():
+    skills.pause()
+    return skills.status()
+
+@app.post('/api/skills/approve')
+def skills_approve(body: dict):
+    try:
+        skills.approve(body.get('seq'), body.get('action'))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return skills.status()
+
+@app.post('/api/skills/mode')
+def skills_mode(body: dict):
+    try:
+        skills.set_mode(body.get('mode'))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return skills.status()
+
+@app.post('/api/skills/{name}/start')
+def skills_start(name: str, body: dict):
+    try:
+        return skills.start(name, body.get('params', {}), body.get('mode', 'approve'))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
 
 @app.get('/video_feed')
 def video_feed():
