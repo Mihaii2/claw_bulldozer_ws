@@ -210,3 +210,10 @@ details.card[open] > summary h3 { margin-bottom: 8px; }
 .recording { color: #fca5a5; font-weight: 700; }
 .record-item { border-top: 1px solid #30363d; padding: 4px 0; font-size: .8rem; }
 .record-item ol { margin: 2px 0 2px 16px; padding: 0; color: #94a3b8; }
+.agent-card input#agent-answer { width: 100%; max-width: none; }
+.agent-card .check { display: flex; gap: 6px; align-items: center; margin: 4px 0; }
+.agent-card a { color: #93c5fd; font-size: .82rem; display: block; margin: 6px 0; }
+.agent-log { max-height: 220px; overflow-y: auto; font-size: .75rem; border-top: 1px solid #30363d; }
+.agent-event { padding: 3px 0; border-bottom: 1px solid #1e293b; overflow-wrap: anywhere; }
+.agent-error { color: #fca5a5; }
+.agent-reason { color: #fde68a; padding-left: 8px; }

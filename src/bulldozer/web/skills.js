@@ -14,10 +14,32 @@
     return data;
   }
 
+  // Optional detector confidence for search/approach; blank = approach.json default.
+  function withConfidence(params) {
+    const raw = get('skill-confidence').value.trim();
+    if (raw === '') return params;
+    const value = Number(raw);
+    if (!Number.isFinite(value) || value < 0.05 || value > 0.95) throw new Error('Detection confidence must be 0.05 to 0.95');
+    return {...params, confidence: Math.round(value * 100) / 100};
+  }
+  let confidencePrefilled = false;
+
   async function start() {
     const target = get('approach-target').value.trim();
     if (!target) { get('approach-status').textContent = 'Enter the target object first.'; return; }
-    try { render(await post('/api/skills/approach/start', {params: {target}, mode: get('approach-mode').value})); }
+    try { render(await post('/api/skills/approach/start', {params: withConfidence({target}), mode: get('approach-mode').value})); }
+    catch (error) { get('approach-status').textContent = error.message; }
+  }
+
+  async function startSearch() {
+    const target = get('search-target').value.trim() || get('approach-target').value.trim();
+    if (!target) { get('approach-status').textContent = 'Enter what to search for.'; return; }
+    try { render(await post('/api/skills/search/start', {params: withConfidence({target}), mode: get('approach-mode').value})); }
+    catch (error) { get('approach-status').textContent = error.message; }
+  }
+
+  async function startSkill(name, params) {
+    try { render(await post(`/api/skills/${name}/start`, {params, mode: get('approach-mode').value})); }
     catch (error) { get('approach-status').textContent = error.message; }
   }
 
@@ -59,6 +81,18 @@
     get('approach-start').disabled = running;
     get('replay-start').disabled = running;
     const health = window.cockpitHealth || {};
+    if (!confidencePrefilled && health.default_confidence != null) {
+      get('skill-confidence').value = health.default_confidence;
+      get('skill-confidence-hint').textContent = `used by search and approach (default ${health.default_confidence} from approach.json)`;
+      confidencePrefilled = true;
+    }
+    get('skill-confidence').disabled = running;
+    get('search-start').disabled = running || Boolean(health.search_config_error);
+    get('clear-view-start').disabled = running;
+    get('drive-start').disabled = running;
+    get('search-info').textContent = health.search_config_error
+      ? `config/search.json: ${health.search_config_error}`
+      : 'Spins in steps until the object is seen. Settings: config/search.json.';
     const pickupButton = get('pickup-skill-start');
     pickupButton.disabled = running || !health.pickup_recording || Boolean(health.pickup_error);
     pickupButton.textContent = health.pickup_recording ? `Start pickup (${health.pickup_recording})` : 'Start pickup';
@@ -81,6 +115,7 @@
     if (running && status.skill !== 'approach') {
       lines.push(`${status.skill} · ${p.message || ''}`);
       if (p.steps) lines.push(`${p.recording}: step ${Math.min(p.step, p.steps)} of ${p.steps}`);
+      if (p.spins) lines.push(`spin ${p.spins_done} of ${p.spins} · seen in ${p.hits}/${p.frames_seen} frames at this stop`);
     } else if (running) {
       lines.push(`${p.state || 'starting'} · ${p.message || ''}`);
       const tof = p.tof_mm == null ? '--' : (p.tof_mm >= 4000 ? 'no return' : `${p.tof_mm} mm`);
@@ -90,6 +125,9 @@
       const r = status.result;
       lines.push(`${status.skill || 'skill'} ${r.status}: ${r.reason}${r.message ? ' · ' + r.message : ''}`);
       const d = r.data || {};
+      if (r.status === 'succeeded' && status.skill === 'search') {
+        lines.push(`${d.spins_done} spin(s) · ${d.label} ${Math.round((d.score || 0) * 100)}% at x ${d.center_x}`);
+      }
       if (r.status === 'succeeded' && status.skill === 'approach') {
         lines.push(`final ToF ${d.final_tof_mm ?? '--'} mm · coast ${d.coast_mm ?? '--'} mm · box bottom ${d.box_bottom ?? '--'} · ${d.elapsed_s} s`);
       }
@@ -144,6 +182,12 @@
   get('approach-start').onclick = start;
   get('replay-start').onclick = startReplay;
   get('pickup-skill-start').onclick = startPickup;
+  get('search-start').onclick = startSearch;
+  get('clear-view-start').onclick = () => startSkill('clear_view', {});
+  get('drive-start').onclick = () => startSkill('drive', {
+    direction: get('drive-direction').value, speed: get('drive-speed').value,
+    duration_ms: parseInt(get('drive-ms').value, 10) || 0});
+  get('search-target').addEventListener('keydown', event => { if (event.key === 'Enter') startSearch(); });
   get('approach-stop').onclick = stop;
   get('approach-pause').onclick = pause;
   get('approach-approve').onclick = approve;

@@ -166,7 +166,7 @@ class Runtime:
             raw = self.frames.get(camera)
             matched = self.observations.get(camera)
             if raw is None or time.monotonic()-raw[1] > 2:
-                raise ValueError('No fresh claw-camera image available')
+                raise ValueError(f'No fresh {camera} camera image available')
             frame, detections = matched if matched and time.monotonic()-matched[0][1] < .75 else (raw, [])
         image = frame[2]
         height, width = image.shape[:2]

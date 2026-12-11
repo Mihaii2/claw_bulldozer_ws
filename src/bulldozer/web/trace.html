@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Agent trace · Bulldozer</title>
+    <style>
+        body { margin: 0; background: #0d1017; color: #e2e8f0; font-family: -apple-system, "Segoe UI", Roboto, sans-serif; }
+        header { display: flex; gap: 10px; align-items: center; padding: 10px 16px; border-bottom: 1px solid #30363d; position: sticky; top: 0; background: #0d1017; }
+        header h1 { font-size: 1.05rem; margin: 0; color: #f59e0b; }
+        select, button, label { font-size: .85rem; }
+        select, button { background: #21262d; color: #e2e8f0; border: 1px solid #475569; border-radius: 4px; padding: 3px 6px; }
+        main { padding: 12px 16px; max-width: 1200px; }
+        .event { border: 1px solid #30363d; border-radius: 6px; margin: 8px 0; background: #161b22; }
+        .event > summary { cursor: pointer; padding: 6px 10px; font-size: .88rem; }
+        .event.error > summary { color: #fca5a5; }
+        .event.operator > summary { color: #93c5fd; }
+        .meta { color: #94a3b8; }
+        .reason { color: #fde68a; margin-left: 4px; }
+        .body { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; padding: 0 10px 10px; }
+        .body h4 { margin: 4px 0; font-size: .78rem; color: #94a3b8; text-transform: uppercase; }
+        pre { background: #0b0f15; border: 1px solid #30363d; border-radius: 4px; padding: 6px; font-size: .75rem; white-space: pre-wrap; word-break: break-word; max-height: 420px; overflow: auto; margin: 0; }
+        img { max-width: 100%; border: 1px solid #30363d; border-radius: 4px; margin-top: 6px; }
+        .stats { color: #94a3b8; font-size: .85rem; }
+    </style>
+</head>
+<body>
+<header>
+    <h1>Agent trace</h1>
+    <select id="session"></select>
+    <label><input type="checkbox" id="follow"> follow live</label>
+    <button id="expand" type="button">Expand all</button>
+    <span class="stats" id="stats"></span>
+</header>
+<main>
+    <p class="meta">Every tool call the agent made: <b>input</b> is exactly what it sent (including its stated reason),
+        <b>output</b> and images are exactly what it received. <b>think</b> = time between the previous answer and this call
+        (the agent and model working); <b>took</b> = cockpit time to answer (includes waiting for your approvals).
+        The agent's own prompt and conversation stay inside the agent app and are not visible here.</p>
+    <div id="events"></div>
+</main>
+<script>
+(() => {
+  const get = id => document.getElementById(id);
+  const params = new URLSearchParams(location.search);
+  let current = params.get('session'), events = [], timer = null;
+  get('follow').checked = params.get('follow') === '1';
+
+  const json = value => JSON.stringify(value, null, 1);
+  function title(e) {
+    if (e.kind === 'operator_answer') return `operator answered "${e.answer}" to "${e.question}"`;
+    if (e.kind === 'settings') return `operator set access ${e.enabled ? 'on' : 'off'}${e.allow_auto ? ', Auto allowed' : ''}`;
+    const out = e.output || {};
+    let text = `${e.tool}`;
+    if (e.tool === 'run_skill') text += ` ${e.input.name}`;
+    if (e.error) text += ` → ERROR: ${e.error}`;
+    else if (out.result) text += ` → ${out.result.status}: ${out.result.reason}`;
+    else if (out.state) text += ` → ${out.state}`;
+    return text;
+  }
+  function render() {
+    const root = get('events');
+    root.replaceChildren();
+    const calls = events.filter(e => e.kind === 'tool_call');
+    const think = calls.map(e => e.think_s).filter(v => v != null);
+    get('stats').textContent = `${calls.length} calls · ${calls.filter(e => e.error).length} refused/failed` +
+      (think.length ? ` · think avg ${(think.reduce((a, b) => a + b, 0) / think.length).toFixed(1)} s, max ${Math.max(...think).toFixed(1)} s` : '');
+    for (const e of events) {
+      const box = document.createElement('details');
+      box.className = 'event' + (e.error ? ' error' : '') + (e.kind !== 'tool_call' ? ' operator' : '');
+      const summary = document.createElement('summary');
+      const meta = document.createElement('span');
+      meta.className = 'meta';
+      meta.textContent = `#${e.seq} ${e.time.slice(11, 19)} ${e.agent || ''}` +
+        (e.kind === 'tool_call' ? ` · think ${e.think_s ?? '–'} s · took ${e.duration_s} s · ` : ' · ');
+      summary.append(meta, title(e));
+      if (e.input && e.input.reason) {
+        const reason = document.createElement('span');
+        reason.className = 'reason';
+        reason.textContent = ` — "${e.input.reason}"`;
+        summary.append(reason);
+      }
+      box.append(summary);
+      if (e.kind === 'tool_call') {
+        const body = document.createElement('div');
+        body.className = 'body';
+        const input = document.createElement('div');
+        input.innerHTML = '<h4>Input (from agent)</h4>';
+        const pin = document.createElement('pre'); pin.textContent = json(e.input); input.append(pin);
+        const output = document.createElement('div');
+        output.innerHTML = '<h4>Output (to agent)</h4>';
+        const pout = document.createElement('pre'); pout.textContent = e.error ? `ERROR: ${e.error}` : json(e.output); output.append(pout);
+        for (const name of e.images || []) {
+          const img = document.createElement('img');
+          img.src = `/api/agent/sessions/${encodeURIComponent(current)}/images/${encodeURIComponent(name)}`;
+          img.alt = name; img.loading = 'lazy';
+          output.append(img);
+        }
+        body.append(input, output);
+        box.append(body);
+      }
+      root.append(box);
+    }
+  }
+  async function load() {
+    if (!current) return;
+    const response = await fetch(`/api/agent/sessions/${encodeURIComponent(current)}`, {cache: 'no-store'});
+    if (!response.ok) return;
+    const data = await response.json();
+    if (data.events.length !== events.length) {
+      const open = new Set([...document.querySelectorAll('details.event[open]')].map(d => d.dataset.seq));
+      events = data.events;
+      render();
+      document.querySelectorAll('details.event').forEach((d, i) => { d.dataset.seq = events[i].seq; if (open.has(String(events[i].seq))) d.open = true; });
+      if (get('follow').checked) window.scrollTo(0, document.body.scrollHeight);
+    }
+  }
+  async function sessions() {
+    const data = await (await fetch('/api/agent/sessions', {cache: 'no-store'})).json();
+    const select = get('session');
+    select.replaceChildren();
+    for (const id of data.sessions) select.append(new Option(id, id));
+    if (!current && data.sessions.length) current = data.sessions[0];
+    if (current) select.value = current;
+    if (!data.sessions.length) get('events').textContent = 'No agent sessions recorded yet.';
+  }
+  get('session').onchange = () => { current = get('session').value; events = []; load(); };
+  get('expand').onclick = () => document.querySelectorAll('details.event').forEach(d => d.open = true);
+  function tick() { if (get('follow').checked) load(); timer = setTimeout(tick, 1000); }
+  sessions().then(load).then(tick);
+})();
+</script>
+</body>
+</html>

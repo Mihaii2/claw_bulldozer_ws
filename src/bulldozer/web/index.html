@@ -66,9 +66,19 @@
                 <div class="card skill-card">
                     <h3>Skills</h3>
                     <label>Mode <select id="approach-mode"><option value="approve">Approve each step</option><option value="auto">Auto</option></select></label>
+                    <label>Detection confidence <input id="skill-confidence" type="number" min="0.05" max="0.95" step="0.05"> <small id="skill-confidence-hint">used by search and approach</small></label>
                     <div class="skill-row">
                         <label>Approach target <input id="approach-target" maxlength="100" placeholder="blue bottle"></label>
                         <button id="approach-start" type="button">Start approach</button>
+                    </div>
+                    <div class="skill-row">
+                        <button id="clear-view-start" type="button">Move arms &amp; cup out of view</button>
+                        <small>Pose "clear_view" in config/poses.json.</small>
+                    </div>
+                    <div class="skill-row">
+                        <label>Search for <input id="search-target" maxlength="100" placeholder="blue bottle"></label>
+                        <button id="search-start" type="button">Start search (360°)</button>
+                        <small id="search-info">Spins in steps until the object is seen. Settings: config/search.json.</small>
                     </div>
                     <div class="skill-row">
                         <button id="pickup-skill-start" type="button">Start pickup</button>
@@ -78,6 +88,16 @@
                         <label>Replay recording <select id="replay-name"><option value="">(no recordings)</option></select></label>
                         <button id="replay-start" type="button">Start replay</button>
                     </div>
+                    <details class="skill-row">
+                        <summary>Agent primitives (drive)</summary>
+                        <div class="row-controls">
+                            <select id="drive-direction"><option value="forward">forward</option><option value="backward">backward</option><option value="spin_left">spin left</option><option value="spin_right">spin right</option><option value="arc_left">arc left</option><option value="arc_right">arc right</option></select>
+                            <select id="drive-speed"><option value="creep">creep</option><option value="slow">slow</option><option value="fast">fast</option></select>
+                            <input id="drive-ms" type="number" min="50" max="1000" step="50" value="300"> ms
+                            <button id="drive-start" type="button">Drive</button>
+                        </div>
+                        <small>Forward/arcs ≤ 1000 ms (creep/slow), backward ≤ 500 ms (creep/slow), spins ≤ 500 ms (any speed).</small>
+                    </details>
                     <button id="approach-pause" type="button">Pause</button><button id="approach-stop" type="button" class="stop-button">STOP</button>
                     <div id="approach-step" class="step-box" hidden>
                         <div id="approach-step-text"></div>
@@ -86,6 +106,21 @@
                     <output id="approach-status">Idle</output>
                     <output id="approach-config-error" class="config-error" hidden></output>
                     <small>Approach settings: src/bulldozer/config/approach.json (re-read at every start). Space approves the shown step, or pauses while moving. Esc, STOP or any manual input stops it.</small>
+                </div>
+
+                <div class="card agent-card">
+                    <h3>Agent (MCP)</h3>
+                    <label class="check"><input type="checkbox" id="agent-enabled"> Allow agent access</label>
+                    <label class="check"><input type="checkbox" id="agent-auto"> Allow Auto (agent skills run without step approvals)</label>
+                    <small id="agent-session">No agent session yet</small>
+                    <div id="agent-question" class="step-box" hidden>
+                        <div id="agent-question-text"></div>
+                        <input id="agent-answer" maxlength="2000" placeholder="Your answer">
+                        <button id="agent-answer-send" type="button">Send answer</button>
+                    </div>
+                    <a id="agent-trace-link" href="/static/trace.html" target="_blank" rel="noopener">Open full trace (inputs, outputs, images) ↗</a>
+                    <div id="agent-log" class="agent-log"></div>
+                    <small>Agents can only run allowed skills (config/agent.json). Approvals, STOP and manual keys stay with you. Connect with ./mcp_server.sh.</small>
                 </div>
 
                 <div class="card teach-card">
@@ -110,24 +145,6 @@
                     <details><summary>Saved benchmarks</summary><button id="refresh-benchmarks" type="button">Refresh results</button><div id="benchmark-results"></div></details>
                 </details>
 
-                <details class="card pickup-card">
-                    <summary><h3>LLM pickup (experimental)</h3></summary>
-                    <label>Execution <select id="pickup-mode"><option value="supervised">Approve each move</option><option value="automatic">Automatic · let it run</option></select></label>
-                    <label>Goal <textarea id="pickup-goal" maxlength="2000" placeholder="Pick up the blue water bottle"></textarea></label>
-                    <label>Connection <select id="pickup-backend"><option value="codex">Codex · ChatGPT login</option><option value="api">OpenAI API · separate billing</option></select></label>
-                    <label>Planner <select id="pickup-model"><option value="gpt-6-luna">GPT-6 Luna</option><option value="gpt-6.1-terra">GPT-6.1 Terra</option><option value="gpt-6.1-sol">GPT-6.1 Sol</option></select></label>
-                    <small>Fixed claw camera · manual controls always override · Space pauses automatic runs · stops after 20 actions</small>
-                    <button id="pickup-start" type="button">Start planning</button><button id="pickup-pause" type="button">Pause</button><button id="pickup-stop" type="button" class="stop-button">STOP</button>
-                    <output id="pickup-status">Idle</output>
-                    <img id="pickup-observation" alt="Snapshot used for this proposal" hidden>
-                    <div id="pickup-proposal"></div>
-                    <button id="pickup-approve" type="button" disabled>Approve once (Space)</button>
-                    <label>Your correction or answer <textarea id="pickup-feedback" maxlength="2000" placeholder="The target is the bottle in the center."></textarea></label>
-                    <button id="pickup-feedback-send" type="button">Send feedback &amp; replan</button>
-                    <button id="pickup-replan" type="button">Try another action (no feedback)</button>
-                    <output id="pickup-feedback-status"></output>
-                    <details><summary>Recent actions</summary><div id="pickup-history"></div></details>
-                </details>
 
                 <details class="card guide-card">
                     <summary><h3>Keyboard</h3></summary>
@@ -145,5 +162,5 @@
             </aside>
         </main>
     </div>
-<script src="/static/manual-focus.js?v=2"></script><script src="/static/vision.js?v=2"></script><script src="/static/pickup.js?v=2"></script><script src="/static/telemetry.js?v=2"></script><script src="/static/skills.js?v=3"></script><script src="/static/teach.js?v=1"></script></body>
+<script src="/static/manual-focus.js?v=2"></script><script src="/static/vision.js?v=2"></script><script src="/static/telemetry.js?v=2"></script><script src="/static/skills.js?v=3"></script><script src="/static/teach.js?v=1"></script><script src="/static/agent.js?v=1"></script></body>
 </html>

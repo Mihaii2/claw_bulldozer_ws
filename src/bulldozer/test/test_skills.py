@@ -478,7 +478,6 @@ def test_skill_http_endpoints_and_limit_change_cancels(monkeypatch):
     robot.tof_status = lambda: {'limit_mm': robot.limit, 'distance_mm': 500}
     monkeypatch.setattr(module, 'skills', runner)
     monkeypatch.setattr(module, 'bridge', robot, raising=False)
-    monkeypatch.setattr(module, 'pickup', SimpleNamespace(status=lambda: {'state': 'idle'}))
 
     def call(method, url, **kwargs):
         async def run():
@@ -488,7 +487,6 @@ def test_skill_http_endpoints_and_limit_change_cancels(monkeypatch):
 
     assert call('POST', '/api/skills/nope/start', json={}).status_code == 400
     assert call('POST', '/api/skills/scripted/start', json={'params': {}}).json()['state'] == 'running'
-    assert call('POST', '/api/pickup/start', json={'goal': 'x'}).status_code == 400  # exclusive
     assert call('POST', '/api/skills/heartbeat').json() == {'ok': True}
     call('POST', '/api/tof/limit', json={'limit_mm': 70})
     status = call('GET', '/api/skills/status').json()
@@ -843,7 +841,6 @@ def test_skill_approval_endpoints(monkeypatch):
     module = load_web_module('skills_approve_http')
     runner, robot, _ = runner_with(Gated())
     monkeypatch.setattr(module, 'skills', runner)
-    monkeypatch.setattr(module, 'pickup', SimpleNamespace(status=lambda: {'state': 'idle'}))
 
     def call(method, url, **kwargs):
         async def run():

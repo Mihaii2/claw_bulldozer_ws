@@ -106,6 +106,34 @@ The ToF `LIMIT` from the recording is applied during the replay. Arm/cup/claw ar
 driving replays durations only, so start from the same distance (e.g. after `approach`).
 Needs the firmware with `ARM:`/`CUP:`/`CLAW:` commands.
 
+## Search (look around 360°)
+
+**Skills → Search for → Start search** spins in place in steps until the phone camera
+sees the object, then stops (result `found`, with where it is in the frame). It looks once
+before the first spin, so an object already in view costs no turning. At each stop it
+brakes, waits `settle_s`, and checks `look_frames` fresh frames; `look_hits` detections
+count as found (one false detection is not enough). After `spins` steps: `not_found`.
+
+Settings in `config/search.json`: `spins` (steps for a full turn), `spin_ms` (burst per
+step), `spin_duty` (255: full torque is the most consistent for turning in place),
+`direction`, and the look settings. The detector and phone tilt come from `approach.json`.
+There is no odometry: tune `spins` × `spin_ms` once by searching for something absent
+(e.g. "unicorn") and checking that it ends facing the start. Keep each step smaller than
+the phone's field of view (about half of it is safe) so nothing falls between two looks.
+
+## Move arms & cup out of view (`clear_view`)
+
+Moves phone tilt, arm, cup and claw together, at teleop speed, to the pose `clear_view`
+in `config/poses.json` (cam 30°, arm 100 %, cup 45°, claw 101.8°), then waits until the
+firmware reports it. Does nothing if already there; `pose_not_reached` if firmware limits
+block a joint. Add more named poses to the same file.
+
+## Drive primitive (`drive`, for agents)
+
+One short timed move, then brake: forward / arcs ≤ 1000 ms (creep or slow), backward
+≤ 500 ms (creep or slow), spins ≤ 500 ms (creep, slow or fast). Slow = 155 straight, 166
+spins; fast = 255. The ToF hard stop stays active. Try it under Skills → Agent primitives.
+
 ## Pickup
 
 **Skills → Start pickup** replays the recording named in `config/pickup.json`

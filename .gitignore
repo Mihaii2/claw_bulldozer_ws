@@ -24,6 +24,7 @@ CMakeFiles/
 CMakeCache.txt
 # Local inference environment, weights and experiment outputs
 .venv-vision/
+.venv-agent/
 *.pt
 benchmark_results/
 # Cached YOLOE text encoders
@@ -34,3 +35,5 @@ mobileclip*.ts
 pickup_results/
 # Skill run traces
 skill_results/
+# Agent traces (inputs/outputs of every agent tool call)
+agent_sessions/

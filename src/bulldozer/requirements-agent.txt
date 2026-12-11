@@ -1,0 +1,2 @@
+# MCP server for LLM agents (own venv: .venv-agent). The robot side needs nothing extra.
+mcp==2.3.0

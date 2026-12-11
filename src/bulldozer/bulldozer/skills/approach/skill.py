@@ -27,7 +27,7 @@ from collections import deque
 from dataclasses import replace
 
 from ...vision.detector import Config as DetectorConfig
-from ..base import FAILED, STOP, SUCCEEDED, Command, Requirements, Skill
+from ..base import CONFIDENCE_SCHEMA, FAILED, STOP, SUCCEEDED, Command, Requirements, Skill, confidence_param
 from ..perception import TargetTracker
 from ..phone_tilt import PhoneTiltSkill
 from .config import DEFAULT_PATH, load
@@ -51,6 +51,7 @@ class ApproachSkill(Skill):
                        'description': 'Text prompt for the object, e.g. "blue bottle"'},
             'limit_mm': {'type': 'integer', 'minimum': 20, 'maximum': 2000,
                          'description': 'Optional stop distance from the ToF face; default from approach.json'},
+            'confidence': CONFIDENCE_SCHEMA,
         },
         'required': ['target'],
         'additionalProperties': False,
@@ -77,8 +78,10 @@ class ApproachSkill(Skill):
                 raise ValueError('limit_mm must be a whole number')
             config = replace(config, tof=replace(config.tof, limit_mm=limit)).validate()
         v = config.vision
+        confidence = confidence_param(params, v.confidence)
+        config = replace(config, vision=replace(v, confidence=confidence))
         self.vision_config = DetectorConfig(backend='yoloe', model=v.model, device=v.device,
-                                            confidence=v.confidence, prompts=(target.strip(),))
+                                            confidence=confidence, prompts=(target.strip(),))
         self.config, self.config_dict, self.target = config, config.to_dict(), target.strip()
         k, s = config.tracking, config.safety
         self.tracker = TargetTracker(k.gate, k.smoothing, k.acquire_hits, k.acquire_window, regate_s=s.miss_tolerance_s)

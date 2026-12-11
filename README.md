@@ -391,6 +391,7 @@ http://10.42.0.x/
 See [the vision guide](src/bulldozer/VISION.md) for isolated dependency setup,
 cockpit detection controls, annotated camera streams and offline benchmark commands.
 
-For image-based, approval-controlled robot planning, see the
-[supervised pickup guide](src/bulldozer/PICKUP.md). Claw camera is the default;
-both camera feeds and manual keyboard teleop remain available by default.
+For autonomous behaviours (search, approach, taught pickup, drive primitives),
+see the [skills guide](src/bulldozer/SKILLS.md); to let LLM agents use them over MCP, see
+the [agent guide](src/bulldozer/AGENT.md).
+Both camera feeds and manual keyboard teleop remain available by default.

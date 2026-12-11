@@ -147,3 +147,17 @@ class Skill:
     def finish(self, status, reason, message='', **data):
         self.result = SkillResult(status, reason, message, data)
         return STOP
+
+
+CONFIDENCE_SCHEMA = {'type': 'number', 'minimum': 0.05, 'maximum': 0.95,
+                     'description': 'Optional detector confidence threshold; default vision.confidence in approach.json'}
+
+
+def confidence_param(params, default):
+    """Optional 'confidence' skill parameter (0.05..0.95), else the configured default."""
+    if 'confidence' not in params:
+        return default
+    value = params['confidence']
+    if type(value) not in (int, float) or not 0.05 <= value <= 0.95:
+        raise ValueError('confidence must be a number from 0.05 to 0.95')
+    return float(value)

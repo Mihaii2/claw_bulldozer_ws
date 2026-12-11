@@ -87,3 +87,18 @@ def test_text_prompt_cache_and_precision():
 def test_text_mode_requires_prompts():
     with pytest.raises(ValueError, match='prompts'):
         Config(backend='yoloe')
+
+
+def test_snapshot_drops_stale_detections():
+    import time
+    from bulldozer.vision.runtime import Runtime
+    runtime = Runtime({'claw': ('unused', False)})
+    image = np.zeros((100, 200, 3), np.uint8)
+    runtime.frames['claw'] = (2, time.monotonic(), image, b'jpeg')
+    runtime.observations['claw'] = ((1, time.monotonic() - 1, image, b'jpeg'), ['obsolete'])
+    observation, jpeg, stamp = runtime.snapshot('claw')
+    assert observation['sequence'] == 2 and observation['detections'] == []
+    assert jpeg.startswith(b'\xff\xd8')
+    runtime.frames['claw'] = (3, time.monotonic() - 5, image, b'jpeg')
+    with pytest.raises(ValueError, match='fresh'):
+        runtime.snapshot('claw')

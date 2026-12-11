@@ -1,0 +1,11 @@
+{
+  "spins": 16,
+  "spin_ms": 250,
+  "spin_duty": 255,
+  "direction": "left",
+  "settle_s": 0.4,
+  "look_frames": 3,
+  "look_hits": 2,
+  "look_timeout_s": 2.0,
+  "detector_timeout_s": 15.0
+}

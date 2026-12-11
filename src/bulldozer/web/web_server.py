@@ -4,7 +4,7 @@ import rclpy
 from rclpy.node import Node
 from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
 from std_msgs.msg import String, Bool, Int32
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 import uvicorn
@@ -17,8 +17,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bulldozer.vision.runtime import Runtime
 from bulldozer.vision.detector import Config
 from fastapi import HTTPException
-from bulldozer.pickup.controller import Controller
-from bulldozer.pickup.planner import PlannerRouter, configured, codex_configured
 from bulldozer.skills.registry import Registry
 from bulldozer.skills.runner import SkillRunner
 from bulldozer.skills.approach import ApproachSkill
@@ -26,12 +24,21 @@ from bulldozer.skills.phone_tilt import PhoneTiltSkill
 from bulldozer.skills.recording import Recorder
 from bulldozer.skills.replay import ReplaySkill
 from bulldozer.skills.pickup import PickupSkill, configured_recording
+from bulldozer.skills.search import SearchSkill, load as load_search_config
+from bulldozer.skills.pose import PoseSkill
+from bulldozer.skills.drive import DriveSkill
 from bulldozer.skills.approach.config import load as load_approach_config
-pickup = None
+from bulldozer.skills.base import confidence_param
+from bulldozer.agent.gateway import AgentError, Gateway
+from bulldozer.agent.trace import Trace
+import base64
+import hmac
+import secrets
 skills = None
+agent = None
 recorder = Recorder(Path(__file__).resolve().parents[1] / 'recordings')
-codex_ready = False
-PICKUP_BUSY = ('planning', 'awaiting_approval', 'executing')
+AGENT_TOKEN_FILE = Path(os.environ.get('BULLDOZER_AGENT_TOKEN_FILE', Path.home() / '.config/bulldozer/agent_token'))
+LOCAL_CLIENTS = {'127.0.0.1', '::1'}
 CONFIG_DIR = Path(__file__).resolve().parents[1] / 'config'
 
 
@@ -48,29 +55,34 @@ def spin_bridge(executor):
 
 @asynccontextmanager
 async def lifespan(app):
-    global bridge, pickup, skills, codex_ready
+    global bridge, skills, agent
     rclpy.init()
     bridge = TeleopBridge()
     executor = SingleThreadedExecutor()
     executor.add_node(bridge)
     ros_thread = threading.Thread(target=spin_bridge, args=(executor,), daemon=True)
     ros_thread.start()
-    pickup = Controller(vision, bridge, PlannerRouter(), Path(__file__).resolve().parents[3]/"pickup_results")
     registry = Registry()
     registry.register('approach', lambda: ApproachSkill(CONFIG_DIR / 'approach.json'))
     registry.register('phone_tilt', PhoneTiltSkill)
     registry.register('replay', lambda: ReplaySkill(recorder.directory))
     registry.register('pickup', lambda: PickupSkill(recorder.directory, CONFIG_DIR / 'pickup.json'))
+    registry.register('search', lambda: SearchSkill(CONFIG_DIR / 'search.json', CONFIG_DIR / 'approach.json'))
+    registry.register('clear_view', lambda: PoseSkill(
+        'clear_view', 'clear_view',
+        'Move arms & cup out of the phone camera view (pose "clear_view" in config/poses.json).',
+        CONFIG_DIR / 'poses.json'))
+    registry.register('drive', DriveSkill)
     skills = SkillRunner(bridge, vision, registry, Path(__file__).resolve().parents[3] / 'skill_results',
-                         heartbeat_s=1.5,
-                         blocker=lambda: 'Pause or stop AI pickup first' if pickup.status()['state'] in PICKUP_BUSY else None)
-    codex_ready = codex_configured()
+                         heartbeat_s=1.5)
+    agent = Gateway(bridge, vision, skills, Trace(Path(__file__).resolve().parents[3] / 'agent_sessions'),
+                    CONFIG_DIR / 'agent.json', agent_detector_config)
+    ensure_agent_token()
     vision.start()
     try:
         yield
     finally:
         skills.close()
-        pickup.close()
         vision.close()
         executor.shutdown(timeout_sec=2)
         ros_thread.join(timeout=3)
@@ -169,7 +181,6 @@ class TeleopBridge(Node):
         limit_mm = max(0, min(2000, int(limit_mm)))
         with self.tof_lock:
             self.tof_limit_mm = limit_mm
-        # Publish directly so changing the safety limit does not abort AI pickup
         self.send_drive(f'LIMIT:{limit_mm}')
 
     def tof_status(self):
@@ -194,10 +205,6 @@ class TeleopBridge(Node):
     def manual_command(self, kind, command):
         if skills and skills.active():
             skills.stop('manual_override')
-        if pickup and pickup.status()['state'] not in ('idle', 'stopped', 'manual_override'):
-            with pickup.lock:
-                pickup.log('manual_input', channel=kind, command=command)
-                pickup.stop('manual_override')
         if kind == 'drive':
             recorder.on_drive(command)
             self.send_drive(command)
@@ -242,7 +249,15 @@ def health():
         'skill': skills.status()['state'] if skills else 'idle',
         **approach_settings(),
         **pickup_settings(),
+        'search_config_error': search_config_error(),
     }
+
+def search_config_error():
+    try:
+        load_search_config(CONFIG_DIR / 'search.json')
+    except ValueError as exc:
+        return str(exc)
+    return None
 
 def pickup_settings():
     try:
@@ -259,7 +274,82 @@ def approach_settings():
     except ValueError as exc:
         return {'phone_default_deg': None, 'approach_overlay': None, 'approach_config_error': str(exc)}
     return {'phone_default_deg': c.phone.tilt_deg, 'approach_config_error': None,
+            'default_confidence': c.vision.confidence,
             'approach_overlay': c.overlay()}
+
+def ensure_agent_token():
+    """Shared secret for the MCP adapter; created once, readable only by this user."""
+    if not AGENT_TOKEN_FILE.is_file():
+        AGENT_TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+        AGENT_TOKEN_FILE.touch(mode=0o600)
+        AGENT_TOKEN_FILE.write_text(secrets.token_urlsafe(32))
+    AGENT_TOKEN_FILE.chmod(0o600)
+    return AGENT_TOKEN_FILE.read_text().strip()
+
+def agent_detector_config(prompt, confidence=None):
+    """Detector for look(prompt): same model/device as the skills (approach.json)."""
+    v = load_approach_config(CONFIG_DIR / 'approach.json').vision
+    params = {} if confidence is None else {'confidence': confidence}
+    return Config(backend='yoloe', model=v.model, device=v.device, prompts=(prompt,),
+                  confidence=confidence_param(params, v.confidence))
+
+def check_agent_request(request: Request):
+    if request.client is None or request.client.host not in LOCAL_CLIENTS:
+        raise HTTPException(403, 'Agent API accepts local connections only')
+    header = request.headers.get('authorization', '')
+    token = AGENT_TOKEN_FILE.read_text().strip() if AGENT_TOKEN_FILE.is_file() else ''
+    if not token or not hmac.compare_digest(header.encode(), f'Bearer {token}'.encode()):
+        raise HTTPException(401, 'Missing or wrong agent token')
+
+@app.post('/api/agent/call/{tool}')
+def agent_call(tool: str, body: dict, request: Request):
+    """Used by the MCP adapter (bulldozer/agent/mcp_server.py). Blocking calls run in the threadpool."""
+    check_agent_request(request)
+    name = body.get('agent')
+    name = name.strip()[:60] if isinstance(name, str) and name.strip() else 'unknown-agent'
+    try:
+        output, images = agent.call(name, tool, body.get('arguments') or {})
+    except AgentError as exc:
+        raise HTTPException(409, str(exc))
+    return {'output': output, 'images': [{'camera': camera, 'jpeg_base64': base64.b64encode(jpeg).decode()}
+                                         for camera, jpeg in images]}
+
+@app.get('/api/agent/panel')
+def agent_panel(after: int = 0):
+    return {**agent.settings(), 'question': agent.open_question(), **agent.trace.current(after)}
+
+@app.post('/api/agent/settings')
+def agent_settings(body: dict):
+    enabled, allow_auto = body.get('enabled'), body.get('allow_auto')
+    if any(v is not None and not isinstance(v, bool) for v in (enabled, allow_auto)):
+        raise HTTPException(400, 'enabled and allow_auto must be true or false')
+    return agent.set_settings(enabled, allow_auto)
+
+@app.post('/api/agent/answer')
+def agent_answer(body: dict):
+    try:
+        agent.answer(body.get('id'), body.get('text'))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return {'ok': True}
+
+@app.get('/api/agent/sessions')
+def agent_sessions():
+    return {'sessions': agent.trace.sessions()}
+
+@app.get('/api/agent/sessions/{session_id}')
+def agent_session(session_id: str):
+    try:
+        return {'id': session_id, 'events': agent.trace.read(session_id)}
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+
+@app.get('/api/agent/sessions/{session_id}/images/{name}')
+def agent_session_image(session_id: str, name: str):
+    try:
+        return FileResponse(agent.trace.image(session_id, name), media_type='image/jpeg')
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
 
 @app.get('/api/recordings')
 def recordings_list():
@@ -311,39 +401,6 @@ def tof_set_limit(body: dict):
         skills.stop('manual_override')
     bridge.set_tof_limit(limit_mm)
     return bridge.tof_status()
-
-@app.get('/api/pickup')
-def pickup_status():
-    return {**pickup.status(), 'api_configured':configured(), 'codex_configured':codex_ready, 'robot_connected':bridge.connected()}
-
-@app.get('/api/pickup/observation/{proposal_id}')
-def pickup_observation(proposal_id: str):
-    with pickup.lock:
-        if not pickup.state.get('proposal') or pickup.state['proposal']['id'] != proposal_id:
-            raise HTTPException(404, 'Observation is no longer current')
-        return FileResponse(pickup.session/(proposal_id+'.jpg'), media_type='image/jpeg', headers={'Cache-Control':'no-store'})
-
-@app.post('/api/pickup/{operation}')
-def pickup_operation(operation: str, body: dict):
-    try:
-        if operation in ('start', 'approve', 'replan', 'feedback') and skills and skills.active():
-            raise ValueError('A skill is running; stop it before using AI pickup')
-        if operation == 'start':
-            pickup.start(body.get('goal', ''), body.get('model', 'gpt-6-luna'), body.get('backend', 'codex'), body.get('mode', 'supervised'))
-        elif operation == 'approve':
-            pickup.approve(body.get('id', ''))
-        elif operation in ('replan','feedback'):
-            feedback = body.get('feedback', '')
-            if operation == 'feedback' and (not isinstance(feedback, str) or not feedback.strip()):
-                raise ValueError('Type a correction or answer, then click Send feedback & replan')
-            pickup.replan(feedback)
-        elif operation in ('stop', 'pause'):
-            pickup.stop('paused' if operation == 'pause' else 'stopped')
-        else:
-            raise ValueError('Unknown pickup operation')
-    except ValueError as exc:
-        raise HTTPException(400, str(exc))
-    return pickup_status()
 
 @app.get('/api/skills')
 def skills_list():

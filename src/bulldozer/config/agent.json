@@ -1,0 +1,5 @@
+{
+  "allowed_skills": ["search", "approach", "pickup", "clear_view", "phone_tilt", "drive"],
+  "max_wait_s": 120,
+  "look_detector_timeout_s": 15
+}
